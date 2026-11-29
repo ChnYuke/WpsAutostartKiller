@@ -38,6 +38,15 @@ namespace WpsAutostartKiller
     // ────────────────────────────────────────────────────────────────────
     internal static class Program
     {
+        /// <summary>版本号（v2.0 起集中在这里：窗口标题、selftest、guard.json、任务描述都用它）。</summary>
+        public const string Version = "2.0.0";
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AttachConsole(int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -68,6 +77,36 @@ namespace WpsAutostartKiller
                 {
                     return SelfTest.RunUpgradeRestore();
                 }
+
+                // ── v2.0 进程清理 / 备份管理 CLI（契约 §6）──
+                if (a0 == "--guard-status" || a0 == "/guard-status")
+                {
+                    return GuardStatusCli();
+                }
+                if (a0 == "--guard-install" || a0 == "/guard-install")
+                {
+                    return GuardInstallCli(args);
+                }
+                if (a0 == "--guard-uninstall" || a0 == "/guard-uninstall")
+                {
+                    return GuardUninstallCli();
+                }
+                if (a0 == "--guard-once" || a0 == "/guard-once")
+                {
+                    return GuardOnceCli(args);
+                }
+                if (a0 == "--backup-list" || a0 == "/backup-list")
+                {
+                    return BackupListCli();
+                }
+                if (a0 == "--restore-backup" || a0 == "/restore-backup")
+                {
+                    return RestoreBackupCli(args);
+                }
+                if (a0 == "--manifest-check" || a0 == "/manifest-check")
+                {
+                    return ManifestCheckCli(args);
+                }
             }
 
             Application.EnableVisualStyles();
@@ -79,6 +118,477 @@ namespace WpsAutostartKiller
             };
             Application.Run(new MainForm());
             return 0;
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  CLI 基础设施（契约 §6：输出同时落盘 <arg>-<时间戳>.log）
+        // ════════════════════════════════════════════════════════════
+
+        /// <summary>
+        /// winexe 没有自己的控制台。父进程已经重定向标准输出（自动化 / QA）时必须保住那个句柄，
+        /// 否则盲目 AttachConsole(-1) 会把句柄换回控制台，重定向文件永远是空的。
+        /// 只有句柄无效（双击 / 计划任务）时才去借父进程的控制台。
+        /// </summary>
+        internal static void AttachCliConsole()
+        {
+            try
+            {
+                IntPtr h = GetStdHandle(-11);
+                if (h == IntPtr.Zero || h == new IntPtr(-1)) AttachConsole(-1);
+            }
+            catch { }
+        }
+
+        private static void WriteCliStdout(string text)
+        {
+            try
+            {
+                using (Stream stdout = Console.OpenStandardOutput())
+                {
+                    if (stdout == null) return;
+                    using (StreamWriter sw = new StreamWriter(stdout, new UTF8Encoding(false)))
+                    {
+                        sw.Write(text);
+                        sw.Flush();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static string SaveCliLog(string tag, string text)
+        {
+            try
+            {
+                string safe = Regex.Replace(tag ?? "cli", "[^A-Za-z0-9_.-]", "");
+                if (safe.Length == 0) safe = "cli";
+                string f = Path.Combine(Paths.ExeDir, safe + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                File.WriteAllText(f, text, Encoding.UTF8);
+                return f;
+            }
+            catch { return null; }
+        }
+
+        private static int EmitCli(string tag, StringBuilder sb, int rc, string tail)
+        {
+            if (tail != null && tail.Length > 0) sb.AppendLine(tail);
+            string saved = SaveCliLog(tag, sb.ToString());
+            if (saved != null) sb.AppendLine("输出已落盘: " + saved);
+            WriteCliStdout(sb.ToString());
+            return rc;
+        }
+
+        /// <summary>取 "mode"/"all" 这类位置参数，或 --mode=xxx 形式。</summary>
+        private static string CliPositional(string[] args, string[] names, int index)
+        {
+            if (args == null || args.Length <= index) return null;
+            string a = (args[index] ?? "").Trim();
+            if (a.Length == 0) return null;
+            foreach (string n in names)
+                if (a.StartsWith(n + "=", StringComparison.OrdinalIgnoreCase)) return a.Substring(n.Length + 1).Trim();
+            return a;
+        }
+
+        private static int CliIntArg(string[] args, string name, int fallback)
+        {
+            if (args == null) return fallback;
+            foreach (string raw in args)
+            {
+                string a = (raw ?? "").Trim();
+                if (a.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int v;
+                    if (int.TryParse(a.Substring(name.Length + 1).Trim(), out v)) return v;
+                }
+            }
+            return fallback;
+        }
+
+        private static bool CliFlag(string[] args, string name)
+        {
+            if (args == null) return false;
+            foreach (string raw in args)
+            {
+                string a = (raw ?? "").Trim();
+                if (string.Equals(a, name, StringComparison.OrdinalIgnoreCase)) return true;
+                if (a.Equals("/" + name.TrimStart('-'), StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  --guard-status
+        // ════════════════════════════════════════════════════════════
+        private static int GuardStatusCli()
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --guard-status ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("版本   : " + Version);
+            sb.AppendLine();
+
+            ProcessGuard.Status s = ProcessGuard.Read();
+            string mode = ProcessGuard.NormalizeMode(s.Mode);
+            sb.AppendLine("模式       : " + mode + "（" + ProcessGuard.ModeText(mode) + "）");
+            sb.AppendLine("已安装     : " + (ProcessGuard.IsInstalled() ? "是" : "否"));
+            sb.AppendLine("计划任务   : " + ProcessGuard.TaskName + "   " + (s.TaskExists ? "存在" : "不存在"));
+            sb.AppendLine("守护进程   : " + s.DaemonCount + " 个");
+            sb.AppendLine("守护存活   : " + (s.DaemonAlive
+                ? "是（心跳 " + s.Heartbeat + "）"
+                : (string.IsNullOrEmpty(s.Heartbeat) ? "否（无心跳）" : "否（心跳 " + s.Heartbeat + " 已超过 90 秒）")));
+            sb.AppendLine("上次清理   : " + (string.IsNullOrEmpty(s.LastCleanupAt) ? "（无记录）" : s.LastCleanupAt));
+            sb.AppendLine("上次结束   : " + (string.IsNullOrEmpty(s.LastKilled) ? "0" : s.LastKilled) + " 个");
+            sb.AppendLine("上次保留   : " + (string.IsNullOrEmpty(s.LastKept) ? "（无）" : s.LastKept));
+            sb.AppendLine("守护 exe   : " + ProcessGuard.GuardExePath + "   " + s.GuardExeText);
+            sb.AppendLine("配置文件   : " + ProcessGuard.ConfigPath + "   " + (File.Exists(ProcessGuard.ConfigPath) ? "存在" : "缺失"));
+            sb.AppendLine("状态文件   : " + ProcessGuard.StatePath + "   " + (File.Exists(ProcessGuard.StatePath) ? "存在" : "缺失"));
+            sb.AppendLine("日志文件   : " + ProcessGuard.GuardLogPath + "   " + (File.Exists(ProcessGuard.GuardLogPath) ? "存在" : "缺失"));
+            sb.AppendLine();
+            sb.AppendLine("--- guard-state.json ---");
+            sb.AppendLine(string.IsNullOrEmpty(s.RawState) ? "（缺失）" : s.RawState);
+
+            return EmitCli("guard-status", sb, 0, null);
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  --guard-install
+        // ════════════════════════════════════════════════════════════
+        private static int GuardInstallCli(string[] args)
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --guard-install ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("版本   : " + Version);
+            sb.AppendLine();
+
+            string mode = CliPositional(args, new string[] { "--mode" }, 1);
+            int grace = CliIntArg(args, "--grace", 1);
+            sb.AppendLine("请求参数 : mode=" + (mode == null ? "（未给）" : mode) + "  grace=" + grace + "s");
+            sb.AppendLine();
+
+            bool ok = false;
+            try
+            {
+                ok = ProcessGuard.Install(mode, grace, delegate(string s) { sb.AppendLine(s); });
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("异常：" + ex.Message);
+                ok = false;
+            }
+
+            sb.AppendLine();
+            sb.AppendLine(ok ? "结论：安装成功（退出码 0）" : "结论：安装未完全成功（退出码 1）");
+            return EmitCli("guard-install", sb, ok ? 0 : 1, null);
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  --guard-uninstall
+        // ════════════════════════════════════════════════════════════
+        private static int GuardUninstallCli()
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --guard-uninstall ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine();
+
+            bool ok = false;
+            try
+            {
+                ok = ProcessGuard.Uninstall(delegate(string s) { sb.AppendLine(s); });
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("异常：" + ex.Message);
+                ok = false;
+            }
+
+            sb.AppendLine();
+            sb.AppendLine(ok ? "结论：已完全卸载（退出码 0）" : "结论：卸载未完全成功（退出码 1）");
+            return EmitCli("guard-uninstall", sb, ok ? 0 : 1, null);
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  --guard-once
+        // ════════════════════════════════════════════════════════════
+        private static int GuardOnceCli(string[] args)
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --guard-once ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine();
+
+            string mode = CliPositional(args, new string[] { "--mode" }, 1);
+            int grace = CliIntArg(args, "--grace", 1);
+            sb.AppendLine("请求参数 : mode=" + (mode == null ? "（未给）" : mode) + "  grace=" + grace + "s");
+            sb.AppendLine();
+
+            int n = -1;
+            try
+            {
+                n = ProcessGuard.Once(mode, grace, delegate(string s) { sb.AppendLine(s); });
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("异常：" + ex.Message);
+                n = -1;
+            }
+
+            sb.AppendLine();
+            if (n < 0) sb.AppendLine("结论：立即清理失败（退出码 1）");
+            else if (ProcessGuard.LastOnceFailed > 0)
+                sb.AppendLine("结论：立即清理完成，结束 " + n + " 个进程，但有 " + ProcessGuard.LastOnceFailed
+                    + " 个没能结束（退出码 1，常见原因是 WPS 自己把它们重新拉起来了，守护会 6 秒后重试）");
+            else sb.AppendLine("结论：立即清理完成，结束 " + n + " 个进程（退出码 0）");
+            return EmitCli("guard-once", sb, (n < 0 || ProcessGuard.LastOnceFailed > 0) ? 1 : 0, null);
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  --backup-list
+        // ════════════════════════════════════════════════════════════
+        private static int BackupListCli()
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --backup-list ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("目录   : " + Paths.ExeDir);
+            sb.AppendLine();
+
+            List<Restorer.BackupInfo> list = new List<Restorer.BackupInfo>();
+            try { list = Restorer.ListBackups(); }
+            catch (Exception ex) { sb.AppendLine("列出备份异常：" + ex.Message); }
+
+            sb.AppendLine("共 " + list.Count + " 份（新 → 旧）");
+            if (list.Count == 0)
+            {
+                sb.AppendLine("（没有 backup-* 或 upgrade-backup-* 目录）");
+                return EmitCli("backup-list", sb, 0, null);
+            }
+
+            sb.AppendLine();
+            sb.AppendLine(string.Format("{0,4}  {1,-19}  {2,-6}  {3,-10}  {4,-4}  {5,6}  {6,-9}  {7}",
+                "序号", "时间", "类型", "进程模式", "升级", "文件数", "大小", "目录"));
+            int idx = 0;
+            foreach (Restorer.BackupInfo b in list)
+            {
+                idx++;
+                sb.AppendLine(string.Format("{0,4}  {1,-19}  {2,-6}  {3,-10}  {4,-4}  {5,6}  {6,-9}  {7}",
+                    idx,
+                    string.IsNullOrEmpty(b.CreatedText) ? "（未知）" : b.CreatedText,
+                    b.Kind == "full" ? "full" : "upgrade",
+                    string.IsNullOrEmpty(b.Mode) ? "-" : b.Mode,
+                    b.HasUpgrade ? "有" : "-",
+                    b.FileCount,
+                    FormatBytes(b.Bytes),
+                    b.Dir));
+            }
+            sb.AppendLine();
+            sb.AppendLine("恢复命令：WpsAutostartKiller.exe --restore-backup #序号 [--with-upgrade]");
+            return EmitCli("backup-list", sb, 0, null);
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes < 1024) return bytes + " B";
+            if (bytes < 1024 * 1024) return (bytes / 1024) + " KB";
+            return (bytes / (1024 * 1024)) + " MB";
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  --restore-backup <dir|latest|#N> [--with-upgrade]
+        // ════════════════════════════════════════════════════════════
+        // ════════════════════════════════════════════════════════════
+        //  --manifest-check <dir|latest|#N>
+        //  v1.5 遗留 bug 的自证工具：旧 Unescape 会把路径里的 `\t`/`\n`/`\r`
+        //  当成转义序列吃掉（`…\work3\test\bin\…` → `…\work3<TAB>est\bin\…`），
+        //  导致「恢复原装」重建 0 条任务。这里把 manifest 解析结果和磁盘实际存在性
+        //  一起打出来，任何一处被吃掉都能一眼看见。
+        // ════════════════════════════════════════════════════════════
+        private static int ManifestCheckCli(string[] args)
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --manifest-check ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine();
+
+            string target = CliPositional(args, new string[] { "--dir" }, 1);
+            if (string.IsNullOrEmpty(target)) target = "latest";
+
+            List<Restorer.BackupInfo> list = new List<Restorer.BackupInfo>();
+            try { list = Restorer.ListBackups(); }
+            catch { }
+
+            string dir = null;
+            if (string.Equals(target, "latest", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (Restorer.BackupInfo b in list)
+                    if (b.Kind == "full") { dir = b.Dir; break; }
+                if (dir == null) dir = Restorer.FindLatestBackup();
+            }
+            else if (target.StartsWith("#", StringComparison.Ordinal))
+            {
+                int n;
+                if (int.TryParse(target.Substring(1), out n) && n >= 1 && n <= list.Count) dir = list[n - 1].Dir;
+            }
+            else
+            {
+                dir = target.Trim('"');
+                if (!Directory.Exists(dir))
+                {
+                    string alt = Path.Combine(Paths.ExeDir, dir);
+                    if (Directory.Exists(alt)) dir = alt;
+                }
+            }
+
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            {
+                sb.AppendLine("✘ 找不到备份目录：" + (target ?? ""));
+                return EmitCli("manifest-check", sb, 1, null);
+            }
+            sb.AppendLine("备份目录 : " + dir);
+            string mf = Path.Combine(dir, "manifest.json");
+            sb.AppendLine("manifest : " + mf + (File.Exists(mf) ? "（存在）" : "（缺失）"));
+            if (!File.Exists(mf))
+            {
+                sb.AppendLine("✘ 没有 manifest.json，无法检查。");
+                return EmitCli("manifest-check", sb, 1, null);
+            }
+            sb.AppendLine();
+
+            Manifest m = Manifest.Load(mf);
+            if (m == null)
+            {
+                sb.AppendLine("✘ manifest 解析失败。");
+                return EmitCli("manifest-check", sb, 1, null);
+            }
+
+            int bad = 0;
+            sb.AppendLine("[tasks] 名称 " + m.TaskNames.Count + " 个，XML " + m.TaskXmls.Count + " 个");
+            for (int i = 0; i < m.TaskXmls.Count; i++)
+            {
+                string xml = m.TaskXmls[i];
+                string name = i < m.TaskNames.Count ? m.TaskNames[i] : "（无名称）";
+                bool ok = !string.IsNullOrEmpty(xml) && File.Exists(xml);
+                if (!ok) bad++;
+                sb.AppendLine(string.Format("  [{0}] {1,-32} exists={2}  {3}", i + 1, name, ok ? "True " : "False", xml));
+                if (xml != null && xml.IndexOf('\t') >= 0)
+                    sb.AppendLine("      ！路径里含制表符 —— 正是 Unescape 链式替换留下的伤");
+                if (xml != null && xml.IndexOf('\n') >= 0)
+                    sb.AppendLine("      ！路径里含换行符 —— 同上");
+            }
+            if (m.TaskXmls.Count == 0) sb.AppendLine("  （manifest 里没有 taskXmls）");
+            sb.AppendLine();
+
+            int fileOk = 0;
+            foreach (string f in m.Files) if (!string.IsNullOrEmpty(f) && File.Exists(f)) fileOk++;
+            sb.AppendLine("[files] " + m.Files.Count + " 项，磁盘存在 " + fileOk + " 项");
+            foreach (string f in m.Files)
+                if (!string.IsNullOrEmpty(f) && (f.IndexOf('\t') >= 0 || f.IndexOf('\n') >= 0 || f.IndexOf('\r') >= 0))
+                    sb.AppendLine("  ！含异常控制字符：" + f.Replace("\t", "<TAB>").Replace("\n", "<LF>").Replace("\r", "<CR>"));
+
+            int dirOk = 0;
+            foreach (string d in m.Dirs) if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dirOk++;
+            sb.AppendLine("[dirs] " + m.Dirs.Count + " 项，磁盘存在 " + dirOk + " 项");
+            sb.AppendLine("[runValues] " + m.RunValues.Count + " 项（matched="
+                + m.RunValues.FindAll(delegate(RunValue rv) { return rv.Matched; }).Count + "）");
+            sb.AppendLine("[processGuard] " + m.ProcessGuard.Count + " 个字段，modeAtBackup="
+                + (m.ProcessGuard.ContainsKey("modeAtBackup") ? m.ProcessGuard["modeAtBackup"] : "（无）"));
+            sb.AppendLine("[upgradeValues] " + m.UpgradeValues.Count + " 项");
+            sb.AppendLine();
+
+            bool pass = (m.TaskXmls.Count > 0 && bad == 0);
+            sb.AppendLine(pass
+                ? "结论：PASS —— taskXmls 全部 exists=True，Unescape 没有再吃掉路径"
+                : "结论：FAIL —— 有 " + (bad == 0 ? "0 个 taskXmls（无法判定）" : bad + " 个 taskXmls 不存在"));
+            return EmitCli("manifest-check", sb, pass ? 0 : 1, null);
+        }
+
+        private static int RestoreBackupCli(string[] args)
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --restore-backup ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine();
+
+            string target = CliPositional(args, new string[] { "--target" }, 1);
+            bool withUpgrade = CliFlag(args, "--with-upgrade");
+            sb.AppendLine("请求参数 : target=" + (target == null ? "（未给）" : target) + "  withUpgrade=" + (withUpgrade ? "是" : "否"));
+            sb.AppendLine();
+
+            List<Restorer.BackupInfo> list = new List<Restorer.BackupInfo>();
+            try { list = Restorer.ListBackups(); }
+            catch { }
+
+            string dir = null;
+            if (string.IsNullOrEmpty(target)) target = "latest";
+
+            if (string.Equals(target, "latest", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (Restorer.BackupInfo b in list)
+                {
+                    if (b.Kind == "full") { dir = b.Dir; break; }
+                }
+                if (dir == null) dir = Restorer.FindLatestBackup();
+                sb.AppendLine("latest   → " + (dir == null ? "（没有 backup-* 目录）" : dir));
+            }
+            else if (target.StartsWith("#", StringComparison.Ordinal))
+            {
+                int n;
+                if (!int.TryParse(target.Substring(1), out n) || n < 1 || n > list.Count)
+                {
+                    sb.AppendLine("✘ 序号无效：" + target + "（--backup-list 一共 " + list.Count + " 份，序号从 1 起）");
+                    return EmitCli("restore-backup", sb, 1, null);
+                }
+                dir = list[n - 1].Dir;
+                sb.AppendLine("#" + n + "      → " + dir);
+            }
+            else
+            {
+                dir = target.Trim('"');
+                if (!Directory.Exists(dir))
+                {
+                    string alt = Path.Combine(Paths.ExeDir, dir);
+                    if (Directory.Exists(alt)) dir = alt;
+                }
+                sb.AppendLine("path     → " + dir);
+            }
+
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            {
+                sb.AppendLine("✘ 找不到可用的备份目录，未做任何改动。");
+                return EmitCli("restore-backup", sb, 1, null);
+            }
+
+            bool bad = false;
+            try
+            {
+                // H1：退出码只认结构化结果里的 HardFailures。
+                // 绝不能再扫日志文本 —— 安装日志里那句「失败重试 3 次」曾把 E5/E6/G5 全判成 rc=1。
+                Restorer.RestoreOutcome outcome = Restorer.RunWithResult(dir, withUpgrade,
+                    delegate(string s) { sb.AppendLine(s); });
+                bad = (outcome != null) && !outcome.Ok;
+                if (outcome != null)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("恢复统计 : 硬失败 " + outcome.HardFailures + " 项，告警 " + outcome.Warnings + " 项");
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("WARN: 恢复过程抛出异常：" + ex.Message);
+                bad = true;
+            }
+
+            sb.AppendLine();
+            sb.AppendLine(bad ? "结论：恢复未完全成功（硬失败，退出码 1）—— 见上方 WARN: 行" : "结论：恢复完成（退出码 0）");
+            return EmitCli("restore-backup", sb, bad ? 1 : 0, null);
         }
     }
 
@@ -367,6 +877,13 @@ namespace WpsAutostartKiller
                 string name = flds.Count > 1 ? flds[1] : (flds.Count > 0 ? flds[0] : "");
                 name = name.Trim().TrimStart('\\');
                 if (name.Length == 0) continue;
+
+                // v2.0：守护自己的计划任务必须排除在外。
+                // 它的动作路径是 …\Kingsoft\WpsAutostartKiller\bin\WpsProcessGuard.exe，
+                // 含 "Kingsoft" 关键字，会被下面的关键字过滤误当成 WPS 任务 ——
+                // 那样「关闭自启」就会把自己的守护任务禁掉、删掉，属于自己踩自己。
+                if (name.StartsWith("WpsProcessGuard_", StringComparison.OrdinalIgnoreCase)) continue;
+
                 if (seen.ContainsKey(name)) continue;
                 seen[name] = true;
 
@@ -443,9 +960,103 @@ namespace WpsAutostartKiller
 
         public static bool CreateFromXml(string name, string xmlFile)
         {
-            string o, e;
-            int rc = Shell.Run("schtasks.exe", "/create /tn " + Q("\\" + name) + " /xml " + Q(xmlFile) + " /f", out o, out e);
-            return rc == 0;
+            string output;
+            return CreateFromXml(name, xmlFile, out output);
+        }
+
+        /// <summary>
+        /// 按备份 XML 重建任务，并把 schtasks 的原始输出回传给调用方（失败原因必须能落进日志）。
+        ///
+        /// H2 事故：备份文件被写成「UTF-8 BOM + 声明 encoding="UTF-16"」，
+        /// schtasks 解析失败（0 条重建），而旧代码只写「重建失败：name」不带原因。
+        /// 这里先把文件按它自己声明的编码重写成临时副本再用，新旧备份都能建。
+        /// </summary>
+        public static bool CreateFromXml(string name, string xmlFile, out string output)
+        {
+            output = "";
+            string temp;
+            string use = NormalizeXmlFile(xmlFile, out temp);
+            try
+            {
+                string o, e;
+                int rc = Shell.Run("schtasks.exe", "/create /tn " + Q("\\" + name) + " /xml " + Q(use) + " /f", 30000, out o, out e);
+                output = ((o ?? "") + " " + (e ?? "")).Trim();
+                return rc == 0;
+            }
+            finally
+            {
+                if (temp != null) { try { File.Delete(temp); } catch { } }
+            }
+        }
+
+        // ── 任务 XML 的编码（H2）──────────────────────────────────────
+        // schtasks 导出的 XML 声明 encoding="UTF-16"，但之前一律用 UTF-8 落盘，
+        // 结果「声明 UTF-16、实际 UTF-8」→ /create /xml 直接解析失败。
+        // 规则：写盘按声明；读盘时若发现声明与实际不符，就按声明重写一份临时文件再交给 schtasks。
+
+        private static string DeclaredEncoding(string xml)
+        {
+            if (string.IsNullOrEmpty(xml)) return "";
+            Match m = Regex.Match(xml, "^\\s*<\\?xml[^>]*encoding\\s*=\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.Trim().ToUpperInvariant() : "";
+        }
+
+        private static bool DeclaredIsUtf16(string xml)
+        {
+            string d = DeclaredEncoding(xml);
+            if (d.Length == 0) return false;
+            return d.StartsWith("UTF-16", StringComparison.Ordinal) || d == "UNICODE" || d == "UCS-2";
+        }
+
+        /// <summary>按 XML 自己声明的编码写盘（声明 UTF-16 → Encoding.Unicode，其余 UTF-8 无 BOM）。</summary>
+        public static void WriteXmlAsDeclared(string path, string xml)
+        {
+            Encoding enc = DeclaredIsUtf16(xml) ? Encoding.Unicode : new UTF8Encoding(false);
+            File.WriteAllText(path, xml ?? "", enc);
+        }
+
+        public static string DeclaredEncodingText(string xml)
+        {
+            string d = DeclaredEncoding(xml);
+            return d.Length == 0 ? "未声明编码（按 UTF-8 落盘）" : ("编码=" + d);
+        }
+
+        /// <summary>
+        /// 若文件实际编码与声明不一致，生成一份按声明编码写到临时目录的副本并返回其路径（temp 非空）；
+        /// 一致时原样返回（temp = null）。老备份（UTF-8 BOM + UTF-16 声明）就是靠这里被救回来的。
+        /// </summary>
+        public static string NormalizeXmlFile(string xmlFile, out string temp)
+        {
+            temp = null;
+            try
+            {
+                if (string.IsNullOrEmpty(xmlFile) || !File.Exists(xmlFile)) return xmlFile;
+
+                byte[] b = File.ReadAllBytes(xmlFile);
+                bool utf8Bom = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF;
+                bool utf16Le = b.Length >= 2 && b[0] == 0xFF && b[1] == 0xFE;
+                bool utf16Be = b.Length >= 2 && b[0] == 0xFE && b[1] == 0xFF;
+
+                Encoding actual = utf16Le ? (Encoding)Encoding.Unicode
+                                : utf16Be ? (Encoding)Encoding.BigEndianUnicode
+                                : (Encoding)new UTF8Encoding(utf8Bom);
+                string text = File.ReadAllText(xmlFile, actual);
+
+                bool declUtf16 = DeclaredIsUtf16(text);
+                bool actUtf16 = utf16Le || utf16Be;
+                if (declUtf16 == actUtf16) return xmlFile;   // 声明与实际自洽，原样用
+
+                string tmp = Path.Combine(Path.GetTempPath(),
+                    "wak-task-" + Guid.NewGuid().ToString("N") + ".xml");
+                File.WriteAllText(tmp, text, declUtf16 ? Encoding.Unicode : (Encoding)new UTF8Encoding(false));
+                temp = tmp;
+                return tmp;
+            }
+            catch
+            {
+                if (temp != null) { try { File.Delete(temp); } catch { } temp = null; }
+                return xmlFile;
+            }
         }
 
         private static string Q(string s) { return "\"" + s + "\""; }
@@ -932,6 +1543,76 @@ namespace WpsAutostartKiller
             return _sb.ToString();
         }
 
+        /// <summary>
+        /// JSON 字符串反转义：单遍扫描，绝不链式 Replace。
+        ///
+        /// 事故（v1.5 遗留，2026-11-29 定位）：旧实现是
+        ///   s.Replace("\\\"","\"").Replace("\\\\","\\").Replace("\\n","\n").Replace("\\r","\r").Replace("\\t","\t")
+        /// 先把 `\\` 折成 `\`，再去解释 `\t`。于是 manifest 里
+        ///   "C:\\Users\\YEHY\\Desktop\\work3\\test\\bin\\backup-…\\WpsUpdateTask_YEHY.xml"
+        /// 折叠后得到 `…\work3\test\bin\…`，其中的 `\t` 立刻被当成制表符，
+        /// 路径变成 `…\work3<TAB>est\bin\…`，File.Exists 必然 false ——
+        /// 「恢复原装」因此重建 0 条任务，而且同样的坑会污染 files / dirs / runValues[].value。
+        ///
+        /// 单遍扫描后，`\\` 一次吃掉两个字符、后面的 `t` 只是普通字符，路径原样保留。
+        /// 支持 \" \\ \/ \n \r \t \uXXXX；其余（含 Windows 路径里的 \b \f \x）一律原样保留。
+        /// </summary>
+        public static string Unescape(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = new StringBuilder(s.Length);
+            int i = 0;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c != '\\') { sb.Append(c); i++; continue; }
+
+                if (i + 1 >= s.Length) { sb.Append('\\'); break; }
+                char n = s[i + 1];
+                switch (n)
+                {
+                    case '"': sb.Append('"'); i += 2; break;
+                    case '\\': sb.Append('\\'); i += 2; break;
+                    case '/': sb.Append('/'); i += 2; break;
+                    case 'n': sb.Append('\n'); i += 2; break;
+                    case 'r': sb.Append('\r'); i += 2; break;
+                    case 't': sb.Append('\t'); i += 2; break;
+                    case 'u':
+                        {
+                            if (i + 5 < s.Length)
+                            {
+                                int code = Hex4(s, i + 2);
+                                if (code >= 0) { sb.Append((char)code); i += 6; break; }
+                            }
+                            // \u 后面不是 4 位十六进制：按普通字符处理
+                            sb.Append('\\'); sb.Append(n); i += 2;
+                            break;
+                        }
+                    default:
+                        // 非 JSON 合法转义（`\b` `\f` `\x` `\w` …）：原样保留反斜杠和字符
+                        sb.Append('\\'); sb.Append(n); i += 2;
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static int Hex4(string s, int start)
+        {
+            int v = 0;
+            for (int k = 0; k < 4; k++)
+            {
+                char c = s[start + k];
+                int d;
+                if (c >= '0' && c <= '9') d = c - '0';
+                else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+                else return -1;
+                v = v * 16 + d;
+            }
+            return v;
+        }
+
         private static string Escape(string s)
         {
             if (s == null) return "";
@@ -972,6 +1653,10 @@ namespace WpsAutostartKiller
         public List<string> FileRecords = new List<string>();   // 备份时的候选文件（含当时不存在的）
         public List<RunValue> RunValues = new List<RunValue>(); // Run/RunOnce 原值，恢复时回写
         public string ServiceOriginalStartMode = "demand";
+        // v2.0：备份时的进程清理状态（manifest.processGuard 的第 0 个对象）
+        public Dictionary<string, string> ProcessGuard = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // v2.0：备份里的升级服务器原值，供「恢复指定备份 [--with-upgrade]」回写
+        public List<UpgradeTarget> UpgradeValues = new List<UpgradeTarget>();
 
         public static Manifest Load(string jsonFile)
         {
@@ -1023,6 +1708,28 @@ namespace WpsAutostartKiller
                 if (rv.Name.Length > 0) m.RunValues.Add(rv);
             }
 
+            // processGuard：v2.0 起写成对象数组（沿用 ObjArray，便于现成解析器读取），只取第 0 个
+            List<Dictionary<string, string>> pg = GrabObjArray(txt, "processGuard");
+            if (pg.Count > 0)
+            {
+                foreach (KeyValuePair<string, string> kv in pg[0])
+                    if (kv.Key != null) m.ProcessGuard[kv.Key] = kv.Value;
+            }
+
+            // upgradeValues：name / originalValue / kind（恢复指定备份时回写升级地址）
+            foreach (Dictionary<string, string> d in GrabObjArray(txt, "upgradeValues"))
+            {
+                string name = Get(d, "name");
+                if (name.Length == 0) continue;
+                UpgradeTarget ut = new UpgradeTarget();
+                ut.Name = name;
+                ut.OriginalValue = Get(d, "originalValue");
+                ut.Kind = Get(d, "kind");
+                if (ut.Kind.Length == 0) ut.Kind = "REG_SZ";
+                ut.Exists = true;
+                m.UpgradeValues.Add(ut);
+            }
+
             return m;
         }
 
@@ -1070,7 +1777,7 @@ namespace WpsAutostartKiller
 
         private static string Unescape(string s)
         {
-            return s.Replace("\\\"", "\"").Replace("\\\\", "\\").Replace("\\n", "\n").Replace("\\r", "\r").Replace("\\t", "\t");
+            return Json.Unescape(s);
         }
     }
 
@@ -1291,7 +1998,15 @@ namespace WpsAutostartKiller
 
         public static int Rewrite(List<RunValue> values, Action<string> log)
         {
+            int failed;
+            return Rewrite(values, log, out failed);
+        }
+
+        /// <summary>回写 Run/RunOnce，并把真正写失败的个数带出来（恢复结论按它算硬失败）。</summary>
+        public static int Rewrite(List<RunValue> values, Action<string> log, out int failed)
+        {
             int n = 0;
+            failed = 0;
             if (values == null) return 0;
             foreach (RunValue rv in values)
             {
@@ -1317,7 +2032,8 @@ namespace WpsAutostartKiller
                 }
                 catch (Exception ex)
                 {
-                    if (log != null) log("回写失败 " + rv.Label + "：" + ex.Message);
+                    failed++;
+                    if (log != null) log("WARN: 回写 " + rv.Label + " 失败：" + ex.Message);
                 }
             }
             return n;
@@ -1784,8 +2500,8 @@ namespace WpsAutostartKiller
                 Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (Match kv in Regex.Matches(obj.Groups[1].Value, "\"([^\"]+)\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\""))
                 {
-                    string val = kv.Groups[2].Value
-                        .Replace("\\\"", "\"").Replace("\\\\", "\\").Replace("\\n", "\n").Replace("\\r", "\r").Replace("\\t", "\t");
+                    // 同一个单遍反转义（旧的链式 Replace 会把 `\test` 吃成制表符）
+                    string val = Json.Unescape(kv.Groups[2].Value);
                     d[kv.Groups[1].Value] = val;
                 }
                 string name;
@@ -1818,30 +2534,18 @@ namespace WpsAutostartKiller
             }
             log("恢复来源：" + source);
 
-            List<UpgradeTarget> now = Read();
-            int done = 0, refused = 0, failedWrites = 0;
+            // 写入逻辑抽到 RestoreValues，供「恢复指定备份 --with-upgrade」复用（行为完全不变）
+            int done = RestoreValues(backup, log);
+
+            int refused = 0, candidates = 0;
             foreach (UpgradeTarget b in backup)
             {
-                string current = "";
-                foreach (UpgradeTarget c in now)
-                    if (string.Equals(c.Name, b.Name, StringComparison.Ordinal)) current = c.OriginalValue;
-
-                log("  " + b.Name.PadRight(13) + " 当前 = " + current);
-
-                // ★ F4 写前断言：备份里的"原值"本身是黑洞地址就绝不写回，
-                //    否则会把 127.0.0.1 当成"恢复成功"，用户以为修好了其实还是断的。
-                if ((b.OriginalValue ?? "").IndexOf(PollutionMark, StringComparison.Ordinal) >= 0)
-                {
-                    refused++;
-                    log("  " + "".PadRight(13) + " 拒绝写回 " + b.Name + "：值为 127.0.0.1，不是原地址");
-                    continue;
-                }
-
-                log("  " + "".PadRight(13) + " 还原 = " + b.OriginalValue + "   [" + b.Kind + "]");
-
-                if (WriteValue(b.Name, b.OriginalValue, b.Kind)) done++;
-                else { failedWrites++; log("      ！写回失败：" + b.Name); }
+                if (string.IsNullOrEmpty(b.Name)) continue;
+                if ((b.OriginalValue ?? "").IndexOf(PollutionMark, StringComparison.Ordinal) >= 0) refused++;
+                else candidates++;
             }
+            int failedWrites = candidates - done;
+            if (failedWrites < 0) failedWrites = 0;
 
             log("");
             log("读回确认：");
@@ -1864,6 +2568,57 @@ namespace WpsAutostartKiller
                 return false;
             }
             return ok == done && done > 0;
+        }
+
+        /// <summary>
+        /// 把一批原值写回注册表，返回写成功个数。
+        /// 写前断言与 Restore 完全一致：originalValue 里出现 127.0.0.1 一律拒绝写回 ——
+        /// 否则会把黑洞地址当成「恢复成功」，用户以为修好了其实还是断的。
+        /// </summary>
+        public static int RestoreValues(List<UpgradeTarget> values, Action<string> log)
+        {
+            int refused, failed;
+            return RestoreValues(values, log, out refused, out failed);
+        }
+
+        /// <summary>
+        /// 把一批原值写回注册表，返回写成功个数；同时带出「拒绝写回」与「写失败」的个数，
+        /// 供恢复结论区分「备份被污染（告警）」和「真的写不进去（硬失败）」。
+        /// 写前断言与 Restore 完全一致：originalValue 里出现 127.0.0.1 一律拒绝写回 ——
+        /// 否则会把黑洞地址当成「恢复成功」，用户以为修好了其实还是断的。
+        /// </summary>
+        public static int RestoreValues(List<UpgradeTarget> values, Action<string> log, out int refused, out int failed)
+        {
+            refused = 0;
+            failed = 0;
+            if (values == null || values.Count == 0) return 0;
+
+            List<UpgradeTarget> now = Read();
+            int done = 0;
+            foreach (UpgradeTarget b in values)
+            {
+                if (b == null || string.IsNullOrEmpty(b.Name)) continue;
+
+                string current = "";
+                foreach (UpgradeTarget c in now)
+                    if (string.Equals(c.Name, b.Name, StringComparison.Ordinal)) current = c.OriginalValue;
+
+                log("  " + b.Name.PadRight(13) + " 当前 = " + current);
+
+                if ((b.OriginalValue ?? "").IndexOf(PollutionMark, StringComparison.Ordinal) >= 0)
+                {
+                    refused++;
+                    log("  " + "".PadRight(13) + " 拒绝写回 " + b.Name + "：值为 127.0.0.1，不是原地址");
+                    continue;
+                }
+
+                string kind = string.IsNullOrEmpty(b.Kind) ? "REG_SZ" : b.Kind;
+                log("  " + "".PadRight(13) + " 还原 = " + b.OriginalValue + "   [" + kind + "]");
+
+                if (WriteValue(b.Name, b.OriginalValue, kind)) done++;
+                else { failed++; log("      ！写回失败：" + b.Name); }
+            }
+            return done;
         }
 
         // ── 往返自测：备份 → 改 → 读回 → 立刻还原 → 再读回 ──
@@ -2160,7 +2915,9 @@ namespace WpsAutostartKiller
                 if (string.IsNullOrEmpty(xml)) { log("任务 XML 导出失败（可能权限受限）：" + t.Name); continue; }
                 string safe = Regex.Replace(t.Name, "[^A-Za-z0-9_.-]", "_");
                 string file = Path.Combine(dir, safe + ".xml");
-                try { File.WriteAllText(file, xml, Encoding.UTF8); taskNames.Add(t.Name); taskXmls.Add(file); log("已备份任务：" + t.Name); }
+                // H2：必须按 XML 自己声明的编码落盘（schtasks 导出的是 UTF-16），
+                //     否则「声明 UTF-16、实际 UTF-8」会让恢复时的 /create /xml 解析失败。
+                try { Tasks.WriteXmlAsDeclared(file, xml); taskNames.Add(t.Name); taskXmls.Add(file); log("已备份任务：" + t.Name + "（" + Tasks.DeclaredEncodingText(xml) + "，" + new FileInfo(file).Length + " 字节）"); }
                 catch { }
             }
 
@@ -2267,9 +3024,25 @@ namespace WpsAutostartKiller
                 });
             }
             j.ObjArray("upgradeValues", upRecords);
+
+            // v2.0：进程清理现场。备份时守护是装着还是没装，决定「恢复原装」第 6 步装回去还是卸掉。
+            Dictionary<string, string> pgNow = ProcessGuard.Snapshot();
+            List<string[]> pgRecords = new List<string[]>();
+            pgRecords.Add(new string[]
+            {
+                "installedAtBackup", PgVal(pgNow, "installedAtBackup"),
+                "modeAtBackup", PgVal(pgNow, "modeAtBackup"),
+                "taskName", PgVal(pgNow, "taskName"),
+                "taskExistedBefore", PgVal(pgNow, "taskExistedBefore"),
+                "guardExePath", PgVal(pgNow, "guardExePath"),
+                "configPath", PgVal(pgNow, "configPath"),
+                "graceSeconds", PgVal(pgNow, "graceSeconds"),
+                "version", PgVal(pgNow, "version")
+            });
+            j.ObjArray("processGuard", pgRecords);
             j.Close();
 
-            try { File.WriteAllText(Path.Combine(dir, "manifest.json"), j.ToString(), Encoding.UTF8); log("已生成 manifest.json（含 fileRecords / tasks / services / runValues）"); }
+            try { File.WriteAllText(Path.Combine(dir, "manifest.json"), j.ToString(), Encoding.UTF8); log("已生成 manifest.json（含 fileRecords / tasks / services / runValues / upgradeValues / processGuard）"); }
             catch (Exception ex) { log("写 manifest 失败：" + ex.Message); }
 
             // 一致性：升级配置也在本备份目录里单独落一份，和「禁用升级」的产物对称。
@@ -2298,8 +3071,36 @@ namespace WpsAutostartKiller
                 log("跳过 " + UpgradeChannel.BackupFileName + "：本次没有可记录的升级配置（WPS 未安装或值不存在）");
             }
 
+            // v2.0：进程清理现场也单独落一份，便于人读与单独核对（与 manifest 内同内容）
+            try
+            {
+                Json g = new Json();
+                g.Open();
+                g.Str("createdAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                g.Str("user", Acl.DomainUser);
+                g.Str("summary", "进程清理状态：" + ProcessGuard.ModeText(PgVal(pgNow, "modeAtBackup"))
+                      + "；备份时安装=" + (PgVal(pgNow, "installedAtBackup") == "true" ? "是" : "否")
+                      + "；任务=" + ProcessGuard.TaskName);
+                g.ObjArray("processGuard", pgRecords);
+                g.Close();
+
+                string pgFile = Path.Combine(dir, "process-guard-before.json");
+                File.WriteAllText(pgFile, g.ToString(), Encoding.UTF8);
+                log("已记录进程清理状态：process-guard-before.json（modeAtBackup=" + PgVal(pgNow, "modeAtBackup")
+                    + "，installedAtBackup=" + PgVal(pgNow, "installedAtBackup")
+                    + "，" + new FileInfo(pgFile).Length + " 字节）");
+            }
+            catch (Exception ex) { log("写 process-guard-before.json 失败：" + ex.Message); }
+
             log("备份完成：" + dir);
             return dir;
+        }
+
+        private static string PgVal(Dictionary<string, string> d, string key)
+        {
+            string v;
+            if (d != null && d.TryGetValue(key, out v) && v != null) return v;
+            return "";
         }
 
         private static string ModeToSc(string mode)
@@ -2366,20 +3167,199 @@ namespace WpsAutostartKiller
             catch { return null; }
         }
 
+        // ────────────────────────────────────────────────────────────
+        //  v2.0：备份列表（GUI 的 BackupForm 与 CLI --backup-list 共用）
+        // ────────────────────────────────────────────────────────────
+        public sealed class BackupInfo
+        {
+            public string Dir;
+            public string Name;
+            public string CreatedText;
+            public string Kind;      // "full" / "upgrade"
+            public string Mode;      // 进程清理模式；完整备份缺失记 "off"，升级备份记 "-"
+            public bool HasUpgrade;
+            public bool HasManifest;
+            public int FileCount;
+            public long Bytes;
+        }
+
+        /// <summary>扫描 exe 同级 backup-* 与 upgrade-backup-*，按目录名倒序（新 → 旧）。</summary>
+        public static List<BackupInfo> ListBackups()
+        {
+            List<BackupInfo> list = new List<BackupInfo>();
+            List<string> dirs = new List<string>();
+            try
+            {
+                dirs.AddRange(Directory.GetDirectories(Paths.ExeDir, "backup-*"));
+                dirs.AddRange(Directory.GetDirectories(Paths.ExeDir, "upgrade-backup-*"));
+            }
+            catch { }
+            dirs.Sort(StringComparer.OrdinalIgnoreCase);
+            for (int i = dirs.Count - 1; i >= 0; i--)
+            {
+                BackupInfo b = DescribeBackup(dirs[i]);
+                if (b != null) list.Add(b);
+            }
+            return list;
+        }
+
+        private static BackupInfo DescribeBackup(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+
+            BackupInfo b = new BackupInfo();
+            b.Dir = dir;
+            b.Name = Path.GetFileName(dir);
+            b.Kind = b.Name.StartsWith("upgrade-backup-", StringComparison.OrdinalIgnoreCase) ? "upgrade" : "full";
+            b.Mode = b.Kind == "upgrade" ? "-" : "off";
+
+            string mf = Path.Combine(dir, "manifest.json");
+            b.HasManifest = File.Exists(mf);
+            string txt = "";
+            if (b.HasManifest)
+            {
+                try { txt = File.ReadAllText(mf, Encoding.UTF8); }
+                catch { txt = ""; }
+            }
+
+            b.CreatedText = ProcessGuard.JsonGet(txt, "createdAt");
+            if (string.IsNullOrEmpty(b.CreatedText)) b.CreatedText = StampFromName(b.Name);
+            if (string.IsNullOrEmpty(b.CreatedText)) b.CreatedText = "";
+
+            if (b.Kind == "full")
+            {
+                string mode = ProcessGuard.JsonGet(txt, "modeAtBackup");
+                if (!string.IsNullOrEmpty(mode)) b.Mode = mode;
+            }
+
+            b.HasUpgrade = false;
+            if (txt.Length > 0)
+            {
+                Match m = Regex.Match(txt, "\"upgradeValues\"\\s*:\\s*\\[(.*?)\\]", RegexOptions.Singleline);
+                if (m.Success && m.Groups[1].Value.IndexOf('{') >= 0) b.HasUpgrade = true;
+            }
+            if (!b.HasUpgrade && File.Exists(Path.Combine(dir, UpgradeChannel.BackupFileName))) b.HasUpgrade = true;
+
+            try
+            {
+                string[] files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories);
+                b.FileCount = files.Length;
+                long sum = 0;
+                foreach (string f in files)
+                {
+                    try { sum += new FileInfo(f).Length; }
+                    catch { }
+                }
+                b.Bytes = sum;
+            }
+            catch { }
+
+            return b;
+        }
+
+        private static string StampFromName(string name)
+        {
+            const string prefix = "upgrade-backup-";
+            string stamp;
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) stamp = name.Substring(prefix.Length);
+            else if (name.StartsWith("backup-", StringComparison.OrdinalIgnoreCase)) stamp = name.Substring("backup-".Length);
+            else return "";
+
+            DateTime t;
+            if (DateTime.TryParseExact(stamp, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out t))
+                return t.ToString("yyyy-MM-dd HH:mm:ss");
+            return "";
+        }
+
         public static void Run(string backupDir, Action<string> log)
         {
+            Run(backupDir, false, log);
+        }
+
+        public static void Run(string backupDir, bool withUpgrade, Action<string> log)
+        {
+            RunWithResult(backupDir, withUpgrade, log);
+        }
+
+        // ────────────────────────────────────────────────────────────
+        //  v2.0.1：恢复结果改成结构化。
+        //  事故背景：原来 CLI 用「日志里含 WARN/失败/异常」判退出码，
+        //  结果守护安装日志里那句「失败重试 3 次」把 E5/E6/G5 全判成 rc=1，
+        //  而且真正的问题（任务重建 0 条）只写了一行没有原因——
+        //  用户看到「退出码 1 + 无 WARN」，完全无法定位。
+        //
+        //  现在的口径：
+        //    HardFailures —— 该做的事没做到（主入口没还原/任务重建立不起来/注册表写不进），rc=1，必须落 WARN: 行；
+        //    Warnings     —— 环境不配合但属于已知现实（非管理员改不动 WpsUpdateLogonTask 的 DACL、备份原值被污染），不影响 rc；
+        //    Skip         —— 本来就不该做（旧备份没字段、未勾选升级、文件不存在），日志写「跳过：」，不得含「失败」。
+        // ────────────────────────────────────────────────────────────
+        public sealed class RestoreOutcome
+        {
+            public int HardFailures;
+            public int Warnings;
+            public List<string> HardMessages = new List<string>();
+            public List<string> WarnMessages = new List<string>();
+            public bool Ok { get { return HardFailures == 0; } }
+        }
+
+        private static void Hard(RestoreOutcome o, Action<string> log, string msg)
+        {
+            o.HardFailures++;
+            o.HardMessages.Add(msg);
+            log("WARN: " + msg);
+        }
+
+        private static void Soft(RestoreOutcome o, Action<string> log, string msg)
+        {
+            o.Warnings++;
+            o.WarnMessages.Add(msg);
+            log("WARN: " + msg);
+        }
+
+        private static void Skip(Action<string> log, string msg)
+        {
+            log("跳过：" + msg);
+        }
+
+        /// <summary>schtasks 的报错是否属于「权限不够」—— 这类只记告警，不算硬失败。</summary>
+        private static bool IsPermissionDenied(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string t = text.ToLowerInvariant();
+            if (t.IndexOf("access is denied", StringComparison.Ordinal) >= 0) return true;
+            if (text.IndexOf("拒绝访问", StringComparison.Ordinal) >= 0) return true;
+            if (t.IndexOf("error: 5", StringComparison.Ordinal) >= 0) return true;
+            if (t.IndexOf("错误: 5", StringComparison.Ordinal) >= 0) return true;
+            if (t.IndexOf("(5)", StringComparison.Ordinal) >= 0 && t.IndexOf("0x", StringComparison.Ordinal) < 0) return true;
+            return false;
+        }
+
+        private static string Short(string s)
+        {
+            s = (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            while (s.IndexOf("  ", StringComparison.Ordinal) >= 0) s = s.Replace("  ", " ");
+            return s.Length > 220 ? s.Substring(0, 220) + "…" : s;
+        }
+
+        public static RestoreOutcome RunWithResult(string backupDir, bool withUpgrade, Action<string> log)
+        {
+            RestoreOutcome o = new RestoreOutcome();
+
             if (string.IsNullOrEmpty(backupDir)) backupDir = FindLatestBackup();
             if (string.IsNullOrEmpty(backupDir))
             {
-                log("找不到任何 backup-* 目录，无法恢复。");
-                return;
+                Hard(o, log, "找不到任何 backup-* 目录，本次恢复什么都没做");
+                log("恢复结论：硬失败 1 项——没有可用备份。");
+                return o;
             }
             log("使用备份：" + backupDir);
 
-            Manifest m = Manifest.Load(Path.Combine(backupDir, "manifest.json"));
+            string manifestFile = Path.Combine(backupDir, "manifest.json");
+            Manifest m = Manifest.Load(manifestFile);
             if (m == null)
             {
-                log("manifest.json 读取失败，只能做保守恢复。");
+                Skip(log, "该备份没有 manifest.json，只能做保守恢复（按现场探测结果处理）");
                 m = new Manifest();
             }
 
@@ -2396,23 +3376,24 @@ namespace WpsAutostartKiller
             foreach (string f in m.FileRecords) if (!unlockTargets.Contains(f)) unlockTargets.Add(f);
             if (layout != null)
             {
-                foreach (string f in new string[] { layout.LauncherRoot, layout.LauncherReal, layout.LauncherO6 }) 
+                foreach (string f in new string[] { layout.LauncherRoot, layout.LauncherReal, layout.LauncherO6 })
                     if (!string.IsNullOrEmpty(f) && !unlockTargets.Contains(f)) unlockTargets.Add(f);
             }
 
-            int unlocked = 0;
+            int unlocked = 0, missing = 0, unlockFailed = 0;
             foreach (string f in unlockTargets)
             {
                 if (string.IsNullOrEmpty(f)) continue;
                 if (!File.Exists(f))
                 {
-                    // 备份时不存在、现在也不存在：属正常，不刷屏
+                    // 备份时不存在、现在也不存在：属正常，只计数不刷屏
+                    missing++;
                     continue;
                 }
                 if (Acl.RemoveDeny(f)) { unlocked++; log("已解锁：" + f); }
-                else log("解锁失败（可能本就不存在或权限受限）：" + f);
+                else { unlockFailed++; Hard(o, log, "解除 DENY 未生效：" + f + "（恢复后该文件仍是锁死状态，需要管理员）"); }
             }
-            log("共解锁 " + unlocked + " 个文件");
+            log("共解锁 " + unlocked + " 个文件" + (missing > 0 ? "；跳过 " + missing + " 个不存在的候选文件" : ""));
 
             List<string> dirTargets = new List<string>();
             foreach (string d in m.Dirs) if (!dirTargets.Contains(d)) dirTargets.Add(d);
@@ -2421,12 +3402,14 @@ namespace WpsAutostartKiller
             string cloudUpd = Path.Combine(Paths.LocalAppData, @"Kingsoft\WPS Cloud Files\update");
             if (Directory.Exists(cloudUpd) && !dirTargets.Contains(cloudUpd)) dirTargets.Add(cloudUpd);
 
+            int dirMissing = 0;
             foreach (string d in dirTargets)
             {
-                if (string.IsNullOrEmpty(d) || !Directory.Exists(d)) continue;
+                if (string.IsNullOrEmpty(d) || !Directory.Exists(d)) { dirMissing++; continue; }
                 if (Acl.RemoveDeny(d)) log("已解锁目录：" + d);
-                else log("目录解锁失败：" + d);
+                else Hard(o, log, "目录 DENY 未解除：" + d);
             }
+            if (dirMissing > 0) Skip(log, dirMissing + " 个候选目录不存在（已建/已删目录不算问题）");
 
             log("");
             log("=== 2. 还原主入口 ===");
@@ -2453,28 +3436,62 @@ namespace WpsAutostartKiller
                     if (!string.IsNullOrEmpty(m.OriginalHash))
                     {
                         string h = WpsProbe.Sha256(launcher);
-                        log(string.Equals(h, m.OriginalHash, StringComparison.OrdinalIgnoreCase)
-                            ? "哈希校验通过，与原始一致"
-                            : "哈希不一致：当前 " + h.Substring(0, 16) + "… 期望 " + m.OriginalHash.Substring(0, 16) + "…");
+                        if (string.Equals(h, m.OriginalHash, StringComparison.OrdinalIgnoreCase))
+                            log("哈希校验通过，与原始一致");
+                        else
+                            Soft(o, log, "主入口哈希与备份不一致（当前 " + Short(h).Substring(0, 16) + "… 期望 "
+                                + Short(m.OriginalHash).Substring(0, 16) + "…，可能被 WPS 自身升级替换过）");
                     }
                 }
-                catch (Exception ex) { log("还原主入口失败：" + ex.Message); }
+                catch (Exception ex) { Hard(o, log, "还原主入口失败：" + ex.Message); }
             }
-            else log("没有 ksolaunch.real.exe，主入口可能本来就是原版");
+            else Skip(log, "没有 ksolaunch.real.exe，主入口可能本来就是原版");
 
             log("");
             log("=== 3. 重建计划任务 ===");
-            int restored = 0;
+            int restored = 0, deniedTasks = 0, failedTasks = 0, noXml = 0;
             for (int i = 0; i < m.TaskXmls.Count; i++)
             {
                 string xml = m.TaskXmls[i];
-                if (!File.Exists(xml)) continue;
-                string name = i < m.TaskNames.Count ? m.TaskNames[i] : Path.GetFileNameWithoutExtension(xml);
-                if (Tasks.CreateFromXml(name, xml)) { log("已重建：" + name); restored++; }
-                else log("重建失败：" + name);
+                string name = i < m.TaskNames.Count ? m.TaskNames[i] : Path.GetFileNameWithoutExtension(xml ?? "");
+                if (string.IsNullOrEmpty(name)) name = "（未知任务）";
+
+                if (string.IsNullOrEmpty(xml) || !File.Exists(xml))
+                {
+                    noXml++;
+                    Skip(log, "任务 " + name + " 没有可用的 XML 文件，无法重建");
+                    continue;
+                }
+
+                string output;
+                if (Tasks.CreateFromXml(name, xml, out output))
+                {
+                    restored++;
+                    log("已重建：" + name);
+                    continue;
+                }
+
+                string reason = Short(output);
+                // 权限类：WpsUpdateLogonTask 的 DACL 只给管理员，非管理员必然被拒 —— 属现实约束，不算硬失败
+                if (IsPermissionDenied(output))
+                {
+                    deniedTasks++;
+                    Soft(o, log, "重建 " + name + " 被拒绝（DACL 限制，需要管理员）：" + reason);
+                }
+                else
+                {
+                    failedTasks++;
+                    Hard(o, log, "重建 " + name + " 失败：" + reason);
+                }
             }
-            if (m.TaskXmls.Count == 0) log("备份里没有任务 XML");
-            else log("共重建 " + restored + " 条任务");
+            if (m.TaskXmls.Count == 0) Skip(log, "备份里没有任务 XML（该备份可能只做了升级配置）");
+            else
+            {
+                log("共重建 " + restored + " 条任务"
+                    + (deniedTasks > 0 ? "，权限被拒 " + deniedTasks + " 条（需管理员）" : "")
+                    + (failedTasks > 0 ? "，失败 " + failedTasks + " 条" : "")
+                    + (noXml > 0 ? "，缺 XML " + noXml + " 条" : ""));
+            }
 
             log("");
             log("=== 4. 服务恢复 ===");
@@ -2483,22 +3500,82 @@ namespace WpsAutostartKiller
                 Svc.SetStart(m.ServiceOriginalStartMode);
                 log("wpscloudsvr 启动类型已设为 " + m.ServiceOriginalStartMode + "，当前：" + Svc.State + " / " + Svc.StartMode);
             }
-            else log("wpscloudsvr 不存在，跳过");
+            else Skip(log, "wpscloudsvr 不存在（未安装该服务）");
 
             log("");
             log("=== 5. Run / RunOnce 回写（D4）===");
             if (m.RunValues.Count == 0)
             {
-                log("manifest 里没有 runValues（可能是旧版备份），跳过回写");
+                Skip(log, "manifest 里没有 runValues（旧版备份），无需回写");
             }
             else
             {
-                int wrote = RunScanner.Rewrite(m.RunValues, log);
+                int failedRun;
+                int wrote = RunScanner.Rewrite(m.RunValues, log, out failedRun);
                 log("共回写 " + wrote + " 个 Run 值");
+                if (failedRun > 0)
+                {
+                    o.HardFailures += failedRun;
+                    o.HardMessages.Add("Run/RunOnce 回写失败 " + failedRun + " 个");
+                }
             }
 
             log("");
-            log("=== 6. 锁残留复核（D3）===");
+            log("=== 6. 进程清理状态 ===");
+            if (m.ProcessGuard.Count == 0)
+            {
+                Skip(log, "该备份未记录进程清理状态（旧版备份）");
+            }
+            else
+            {
+                string gmode = PgGet(m.ProcessGuard, "modeAtBackup");
+                if (gmode.Length == 0 || string.Equals(gmode, "off", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (ProcessGuard.IsInstalled())
+                    {
+                        if (ProcessGuard.Uninstall(delegate(string s) { log(s); }))
+                            log("已恢复到「未启用进程清理」的原状");
+                        else
+                            Hard(o, log, "卸载进程清理守护未完成，没能回到「未启用」状态");
+                    }
+                    else Skip(log, "备份时未启用进程清理，当前也未启用");
+                }
+                else
+                {
+                    int grace = 1;
+                    int.TryParse(PgGet(m.ProcessGuard, "graceSeconds"), out grace);
+                    if (ProcessGuard.Install(gmode, grace, delegate(string s) { log(s); }))
+                        log("已按备份恢复进程清理：" + gmode);
+                    else
+                        Hard(o, log, "恢复进程清理守护未成功（mode=" + gmode + "）");
+                }
+            }
+
+            log("");
+            log("=== 7. 升级服务器地址（可选）===");
+            if (!withUpgrade)
+            {
+                Skip(log, "未勾选「同时恢复升级地址」（可用『恢复升级』单独还原）");
+            }
+            else if (m.UpgradeValues.Count == 0)
+            {
+                Skip(log, "该备份没有 upgradeValues");
+            }
+            else
+            {
+                int refused, failedUp;
+                int n = UpgradeChannel.RestoreValues(m.UpgradeValues, delegate(string s) { log(s); }, out refused, out failedUp);
+                log("共回写 " + n + " 个升级地址");
+                if (refused > 0) Soft(o, log, "有 " + refused + " 个升级地址的原值含 127.0.0.1（备份已污染），已拒绝写回");
+                if (failedUp > 0)
+                {
+                    o.HardFailures += failedUp;
+                    o.HardMessages.Add("升级地址写回失败 " + failedUp + " 个");
+                }
+            }
+
+            log("");
+            log("=== 8. 锁残留复核（D3）===");
             int leftover = 0;
             List<string> verify = new List<string>();
             if (!string.IsNullOrEmpty(launcher)) verify.Add(launcher);
@@ -2509,7 +3586,7 @@ namespace WpsAutostartKiller
                 if (Acl.HasDeny(p))
                 {
                     leftover++;
-                    log("WARN：仍有 DENY 残留，不是干净原装 —— " + p);
+                    Hard(o, log, "仍有 DENY 残留，不是干净原装：" + p);
                 }
                 else log("干净（无 DENY）：" + p);
             }
@@ -2517,10 +3594,32 @@ namespace WpsAutostartKiller
             if (!string.IsNullOrEmpty(real) && !File.Exists(real))
                 log("说明：" + real + " 已改名为主入口，不再单独存在");
             if (leftover == 0) log("原版文件已无任何 DENY 残留，可视为真原装");
-            else log("WARN：有 " + leftover + " 个文件仍带 DENY，请用管理员重跑一次恢复");
 
             log("");
+            log("=== 恢复结论 ===");
+            log("硬失败 " + o.HardFailures + " 项，告警 " + o.Warnings + " 项");
+            if (o.HardFailures > 0)
+            {
+                log("结论：恢复未完全成功 —— 见上方 WARN: 行（共 " + o.HardFailures + " 项）");
+            }
+            else if (o.Warnings > 0)
+            {
+                log("结论：恢复完成，有 " + o.Warnings + " 项告警（权限现实，不影响退出码）");
+                foreach (string w in o.WarnMessages) log("   · " + w);
+            }
+            else
+            {
+                log("结论：恢复完成，无告警");
+            }
             log("恢复完成。建议重启一次让图标缓存与任务计划完全生效。");
+            return o;
+        }
+
+        private static string PgGet(Dictionary<string, string> d, string key)
+        {
+            string v;
+            if (d != null && d.TryGetValue(key, out v) && v != null) return v.Trim();
+            return "";
         }
     }
 
@@ -2540,6 +3639,8 @@ namespace WpsAutostartKiller
         public int ProcCount;
         public int UpgradeLevel;
         public string UpgradeText;
+        public int ProcessGuardLevel;      // 0 绿 2 红 3 灰（未启用）
+        public string ProcessGuardText;
 
         public static Snapshot Take(WpsLayout l)
         {
@@ -2582,6 +3683,40 @@ namespace WpsAutostartKiller
             s.UpgradeText = UpgradeChannel.State(out upLevel, out upSvr);
             s.UpgradeLevel = upLevel;
 
+            // v2.0：进程清理这一行。判定口径与 ProcessGuardForm / --guard-status 完全一致。
+            try
+            {
+                ProcessGuard.Status gs = ProcessGuard.Read();
+                string gm = ProcessGuard.NormalizeMode(gs.Mode);
+                if (gm == ProcessGuard.ModeOff && gs.DaemonCount == 0 && !gs.TaskExists)
+                {
+                    s.ProcessGuardText = "未启用";
+                    s.ProcessGuardLevel = 3;
+                }
+                else
+                {
+                    string name = gm == ProcessGuard.ModeAll ? "全清" : "保留同步云盘";
+                    if (gs.DaemonAlive)
+                    {
+                        s.ProcessGuardText = name + " · 守护运行中";
+                        s.ProcessGuardLevel = 0;
+                    }
+                    else
+                    {
+                        s.ProcessGuardText = "已配置 · 守护未运行";
+                        s.ProcessGuardLevel = 2;
+                    }
+                    DateTime cleanAt;
+                    if (!string.IsNullOrEmpty(gs.LastCleanupAt) && DateTime.TryParse(gs.LastCleanupAt, out cleanAt))
+                        s.ProcessGuardText += "   上次清理 " + cleanAt.ToString("HH:mm:ss");
+                }
+            }
+            catch
+            {
+                s.ProcessGuardText = "未启用";
+                s.ProcessGuardLevel = 3;
+            }
+
             return s;
         }
     }
@@ -2596,11 +3731,11 @@ namespace WpsAutostartKiller
 
         private Label _lblVersion, _lblRoot, _lblKind, _lblAdmin;
         private Panel _banner;
-        private Label[,] _dots = new Label[7, 1];
-        private Label[] _rowValues = new Label[7];
+        private Label[,] _dots = new Label[8, 1];
+        private Label[] _rowValues = new Label[8];
         private RichTextBox _log;
         private Button _btnDetect, _btnBackup, _btnKill, _btnRestore, _btnOpenLog, _btnElevate;
-        private Button _btnUpdOff, _btnUpdOn;
+        private Button _btnUpdOff, _btnUpdOn, _btnGuard, _btnBackupMgr;
         private bool _busy;
 
         public MainForm()
@@ -2625,9 +3760,9 @@ namespace WpsAutostartKiller
         // ── 布局 ──
         private void InitializeUi()
         {
-            Text = "WPS 开机自启关闭器";
-            MinimumSize = new Size(980, 760);
-            Size = new Size(1020, 800);
+            Text = "WPS 开机自启关闭器 v" + Program.Version;
+            MinimumSize = new Size(980, 820);
+            Size = new Size(1020, 860);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9f);
             BackColor = Color.FromArgb(246, 247, 249);
@@ -2640,7 +3775,7 @@ namespace WpsAutostartKiller
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));
             Controls.Add(root);
 
@@ -2703,16 +3838,16 @@ namespace WpsAutostartKiller
             TableLayoutPanel gt = new TableLayoutPanel();
             gt.Dock = DockStyle.Fill;
             gt.ColumnCount = 3;
-            gt.RowCount = 7;
+            gt.RowCount = 8;
             gt.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 26));
             gt.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 230));
             gt.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            for (int i = 0; i < 7; i++) gt.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / 7f));
+            for (int i = 0; i < 8; i++) gt.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / 8f));
             grid.Controls.Add(gt);
 
             string[] names = new string[]
             {
-                "计划任务数", "wpscloudsvr", "文件锁", "目录锁", "主入口", "WPS 进程数", "升级通道"
+                "计划任务数", "wpscloudsvr", "文件锁", "目录锁", "主入口", "WPS 进程数", "升级通道", "进程清理"
             };
             for (int i = 0; i < names.Length; i++)
             {
@@ -2739,13 +3874,23 @@ namespace WpsAutostartKiller
                 _rowValues[i] = val;
             }
 
-            // ── 按钮行 ──
-            FlowLayoutPanel bar = new FlowLayoutPanel();
-            bar.Dock = DockStyle.Fill;
-            bar.FlowDirection = FlowDirection.LeftToRight;
-            bar.WrapContents = false;
-            bar.Padding = new Padding(0, 8, 0, 0);
-            root.Controls.Add(bar, 0, 3);
+            // ── 按钮行（v2.0：两行，行高合计 92）──
+            // 两个 FlowLayoutPanel 各自 WrapContents=true 上下叠放：这样「哪四个按钮在第一行」
+            // 是确定的，不会因为窗口宽度变化把第 5 个按钮挤到第一行去。
+            TableLayoutPanel barBox = new TableLayoutPanel();
+            barBox.Dock = DockStyle.Fill;
+            barBox.ColumnCount = 1;
+            barBox.RowCount = 2;
+            barBox.Margin = new Padding(0);
+            barBox.Padding = new Padding(0);
+            barBox.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            barBox.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            root.Controls.Add(barBox, 0, 3);
+
+            FlowLayoutPanel bar = MakeButtonRow();
+            FlowLayoutPanel bar2 = MakeButtonRow();
+            barBox.Controls.Add(bar, 0, 0);
+            barBox.Controls.Add(bar2, 0, 1);
 
             _btnDetect = MakeButton("检测", 100, delegate { Detect(); });
             _btnBackup = MakeButton("备份", 100, delegate { BackupOnly(); });
@@ -2753,15 +3898,20 @@ namespace WpsAutostartKiller
             _btnRestore = MakeButton("恢复原装", 120, delegate { RestoreAsync(); });
             _btnUpdOff = MakeButton("禁用升级", 110, delegate { UpgradeDisableAsync(); });
             _btnUpdOn = MakeButton("恢复升级", 110, delegate { UpgradeRestoreAsync(); });
+            _btnGuard = MakeButton("进程清理…", 130, delegate { GuardDialog(); });
+            _btnBackupMgr = MakeButton("备份管理…", 130, delegate { BackupDialog(); });
             _btnOpenLog = MakeButton("打开日志目录", 130, delegate { OpenLogDir(); });
 
             bar.Controls.Add(_btnDetect);
             bar.Controls.Add(_btnBackup);
             bar.Controls.Add(_btnKill);
             bar.Controls.Add(_btnRestore);
-            bar.Controls.Add(_btnUpdOff);
-            bar.Controls.Add(_btnUpdOn);
-            bar.Controls.Add(_btnOpenLog);
+
+            bar2.Controls.Add(_btnUpdOff);
+            bar2.Controls.Add(_btnUpdOn);
+            bar2.Controls.Add(_btnGuard);
+            bar2.Controls.Add(_btnBackupMgr);
+            bar2.Controls.Add(_btnOpenLog);
 
             // ── 底部：日志 ──
             GroupBox logBox = new GroupBox();
@@ -2816,6 +3966,18 @@ namespace WpsAutostartKiller
             return b;
         }
 
+        /// <summary>一行按钮容器：WrapContents=true，窗口变窄时自己折行，不会把按钮推出可见区。</summary>
+        private static FlowLayoutPanel MakeButtonRow()
+        {
+            FlowLayoutPanel bar = new FlowLayoutPanel();
+            bar.Dock = DockStyle.Fill;
+            bar.FlowDirection = FlowDirection.LeftToRight;
+            bar.WrapContents = true;
+            bar.Padding = new Padding(0, 6, 0, 0);
+            bar.Margin = new Padding(0);
+            return bar;
+        }
+
         // ── 日志 ──
         private void LogLine(string msg)
         {
@@ -2859,6 +4021,9 @@ namespace WpsAutostartKiller
             _btnRestore.Enabled = !busy;
             if (_btnUpdOff != null) _btnUpdOff.Enabled = !busy;
             if (_btnUpdOn != null) _btnUpdOn.Enabled = !busy;
+            if (_btnGuard != null) _btnGuard.Enabled = !busy;
+            if (_btnBackupMgr != null) _btnBackupMgr.Enabled = !busy;
+            if (_btnOpenLog != null) _btnOpenLog.Enabled = !busy;
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }
 
@@ -2948,6 +4113,7 @@ namespace WpsAutostartKiller
             Set(4, s.ShimInstalled ? 0 : 1, s.ShimInstalled ? "守卫壳（已封锁）" : "原版程序（未封锁）");
             Set(5, s.ProcCount == 0 ? 0 : 1, s.ProcCount + " 个");
             Set(6, s.UpgradeLevel, s.UpgradeText);
+            Set(7, s.ProcessGuardLevel, s.ProcessGuardText);
         }
 
         private void Set(int row, int level, string text)
@@ -3060,6 +4226,46 @@ namespace WpsAutostartKiller
             });
         }
 
+        // ── 进程清理 / 备份管理（v2.0，对话框在 UiExtras.cs）──
+        private void GuardDialog()
+        {
+            if (_busy) { LogLine("正在执行其它操作，请稍候。", Color.Khaki); return; }
+            try
+            {
+                LogLine("──────── 进程清理 ────────", Color.Plum);
+                using (ProcessGuardForm f = new ProcessGuardForm(delegate(string s) { LogLine(s); }))
+                {
+                    DialogResult r = f.ShowDialog(this);
+                    if (r == DialogResult.OK)
+                    {
+                        LogLine("进程清理设置已更新，刷新状态。", Color.LightGreen);
+                        RefreshStatus();
+                    }
+                    else LogLine("未做改动。", Color.DimGray);
+                }
+            }
+            catch (Exception ex) { LogLine("打开进程清理窗口失败：" + ex.Message, Color.Salmon); }
+        }
+
+        private void BackupDialog()
+        {
+            if (_busy) { LogLine("正在执行其它操作，请稍候。", Color.Khaki); return; }
+            try
+            {
+                LogLine("──────── 备份管理 ────────", Color.Plum);
+                using (BackupForm f = new BackupForm(delegate(string s) { LogLine(s); }))
+                {
+                    DialogResult r = f.ShowDialog(this);
+                    if (r == DialogResult.OK)
+                    {
+                        LogLine("备份/恢复操作已完成，刷新状态。", Color.LightGreen);
+                        RefreshStatus();
+                    }
+                }
+            }
+            catch (Exception ex) { LogLine("打开备份管理窗口失败：" + ex.Message, Color.Salmon); }
+        }
+
         private void OpenLogDir()
         {
             try
@@ -3097,11 +4303,12 @@ namespace WpsAutostartKiller
 
         public static int Run()
         {
-            try { AttachConsole(-1); } catch { }
+            Program.AttachCliConsole();
 
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== WpsAutostartKiller --selftest ===");
             sb.AppendLine("时间        : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("版本        : " + Program.Version);
             sb.AppendLine("exe         : " + Application.ExecutablePath);
             sb.AppendLine("管理员      : " + (IsAdmin() ? "是" : "否"));
             sb.AppendLine();
@@ -3160,6 +4367,32 @@ namespace WpsAutostartKiller
             }
 
             sb.AppendLine("WPS 进程数  : " + ProcessKiller.CountWpsProcesses());
+            sb.AppendLine();
+
+            // v2.0：进程清理段落
+            sb.AppendLine("[进程清理]");
+            try
+            {
+                ProcessGuard.Status gs = ProcessGuard.Read();
+                string gm = ProcessGuard.NormalizeMode(gs.Mode);
+                sb.AppendLine("模式        : " + gm + "（" + ProcessGuard.ModeText(gm) + "）");
+                sb.AppendLine("已安装      : " + (ProcessGuard.IsInstalled() ? "是" : "否"));
+                sb.AppendLine("计划任务    : " + ProcessGuard.TaskName + "   " + (gs.TaskExists ? "存在" : "不存在"));
+                sb.AppendLine("守护进程    : " + gs.DaemonCount + " 个"
+                    + (gs.DaemonAlive ? "（存活，心跳 " + gs.Heartbeat + "）" : "（未运行或心跳过期）"));
+                sb.AppendLine("上次清理    : " + (string.IsNullOrEmpty(gs.LastCleanupAt) ? "（无记录）" : gs.LastCleanupAt)
+                    + "   结束 " + (string.IsNullOrEmpty(gs.LastKilled) ? "0" : gs.LastKilled) + " 个"
+                    + (string.IsNullOrEmpty(gs.LastKept) ? "" : "，保留 " + gs.LastKept));
+                sb.AppendLine("守护 exe    : " + ProcessGuard.GuardExePath + "   " + gs.GuardExeText);
+                sb.AppendLine("状态目录    : " + ProcessGuard.StateDir);
+                string[] gtail = ProcessGuard.Tail(3);
+                if (gtail.Length > 0)
+                {
+                    sb.AppendLine("guard.log 末 3 行 :");
+                    foreach (string line in gtail) sb.AppendLine("    " + line);
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("读取进程清理状态异常：" + ex.Message); }
             sb.AppendLine();
 
             sb.AppendLine("[开机判定]");
@@ -3230,7 +4463,7 @@ namespace WpsAutostartKiller
         /// </summary>
         public static int RunBackupOnly()
         {
-            try { AttachConsole(-1); } catch { }
+            Program.AttachCliConsole();
 
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== WpsAutostartKiller --backup-only（只备份，不改系统）===");
@@ -3267,13 +4500,18 @@ namespace WpsAutostartKiller
                         "launcherRoot", "launcherReal", "originalHash",
                         "files", "fileRecords", "dirs",
                         "tasks", "taskNames", "taskXmls",
-                        "service", "services", "runValues"
+                        "service", "services", "runValues",
+                        "upgradeValues", "processGuard"
                     };
                     foreach (string f in fields)
                     {
                         bool hit = json.IndexOf("\"" + f + "\"", StringComparison.Ordinal) >= 0;
                         sb.AppendLine(string.Format("  {0,-16}: {1}", f, hit ? "有" : "缺失"));
                     }
+                    sb.AppendLine();
+                    sb.AppendLine("[进程清理现场]");
+                    string pgFile = Path.Combine(dir, "process-guard-before.json");
+                    sb.AppendLine("  process-guard-before.json : " + (File.Exists(pgFile) ? "有" : "缺失"));
                     sb.AppendLine();
                     sb.AppendLine("[manifest.json 原文]");
                     sb.AppendLine(json);
@@ -3306,7 +4544,7 @@ namespace WpsAutostartKiller
 
         public static int RunUpgradeTest()
         {
-            try { AttachConsole(-1); } catch { }
+            Program.AttachCliConsole();
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== WpsAutostartKiller --upgrade-test ===");
             sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
@@ -3324,7 +4562,7 @@ namespace WpsAutostartKiller
 
         public static int RunUpgradeState()
         {
-            try { AttachConsole(-1); } catch { }
+            Program.AttachCliConsole();
             StringBuilder sb = new StringBuilder();
             int level;
             string svr;
@@ -3341,7 +4579,7 @@ namespace WpsAutostartKiller
 
         public static int RunUpgradeDisable()
         {
-            try { AttachConsole(-1); } catch { }
+            Program.AttachCliConsole();
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== WpsAutostartKiller --upgrade-disable ===");
             sb.AppendLine();
@@ -3354,7 +4592,7 @@ namespace WpsAutostartKiller
 
         public static int RunUpgradeRestore()
         {
-            try { AttachConsole(-1); } catch { }
+            Program.AttachCliConsole();
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== WpsAutostartKiller --upgrade-restore ===");
             sb.AppendLine();
