@@ -1,8 +1,9 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
     WPS-Autostart-Portable.ps1
     =====================================================================
     通用版：不写死任何路径 / 任务名 / 哈希，可在任意电脑上直接跑。
+    版本：v2.0.0（新增「进程清理守护」与「按版本恢复备份」，与 GUI/CLI 完全互通）
 
     能自动适应的情况：
       * 用户级安装   %LOCALAPPDATA%\Kingsoft\WPS Office\<版本>\
@@ -13,11 +14,36 @@
       * 任意 WPS 版本  原版哈希在首次运行时现场记录成基线，不依赖已知值
       * 组件缺失     wtoolex 不存在、ksolaunch 不存在，都不报错，按实际能锁的都锁
 
-    用法：
+    用法（原有功能）：
         .\WPS-Autostart-Portable.ps1              # 默认：只检测并报告，不改动任何东西
-        .\WPS-Autostart-Portable.ps1 -Apply       # 执行封锁
+        .\WPS-Autostart-Portable.ps1 -Apply       # 执行封锁（关闭自启）
         .\WPS-Autostart-Portable.ps1 -Apply -DryRun   # 演练，只打印将要做什么
         .\WPS-Autostart-Portable.ps1 -Restore     # 恢复原装
+
+    用法（v2.0 新增：进程清理 / 备份版本恢复，独立于上面的封锁流程）：
+        .\WPS-Autostart-Portable.ps1 -ProcessModeStatus                 # 打印守护状态
+        .\WPS-Autostart-Portable.ps1 -ProcessMode all                   # 只装/切守护：全清
+        .\WPS-Autostart-Portable.ps1 -ProcessMode keep-sync             # 只装/切守护：保留同步云盘
+        .\WPS-Autostart-Portable.ps1 -ProcessMode off                   # 只卸守护（= 恢复原状）
+        .\WPS-Autostart-Portable.ps1 -RestoreProcessMode                # 卸载守护（同上，等价写法）
+        .\WPS-Autostart-Portable.ps1 -BackupList                        # 列出 backup-* / upgrade-backup-*
+        .\WPS-Autostart-Portable.ps1 -RestoreBackup latest              # 从最新备份恢复
+        .\WPS-Autostart-Portable.ps1 -RestoreBackup '#2' -WithUpgrade    # 从第 2 份恢复并还原升级地址
+        .\WPS-Autostart-Portable.ps1 -RestoreBackup 'C:\path\backup-2026...'
+
+    ⚠ v2.0 起 -ProcessMode 是**独立动作**：只要给了 -ProcessMode，本次只做进程清理，
+      并忽略 -Apply（会打印一行提示）。想「封锁 + 装守护」请分两步跑：先 -Apply，再 -ProcessMode all。
+      这样设计是为了避免「只想装个守护，结果把自启封锁也做了」的误伤。
+
+    注意：-RestoreBackup 的序号写法 '#2' 必须加引号 —— PowerShell 里 # 是注释符，
+          不加引号会被当成注释吞掉（直接写 2 也可以，脚本会自动补成 #2）。
+
+    实现约定（v2.0）：本脚本**不做**窗口检测、不自己判断该杀哪些进程。所有动作都转调
+      WpsAutostartKiller.exe --guard-status / --guard-install / --guard-uninstall
+                            --backup-list / --restore-backup
+      找不到主程序时才用 schtasks / taskkill 等价命令，并把每条命令原样打印出来。
+      调用外部程序一律「重定向到临时文件 + 30 秒超时」：被调命令若拉起常驻子进程（守护）
+      会一直占着输出句柄，用 ReadToEnd() 等 EOF 会把脚本挂死。
 
     权限：
         安装目录在 %LOCALAPPDATA% 时用户级即可；
@@ -29,7 +55,24 @@ param(
     [switch]$Restore,
     [switch]$DryRun,
     [switch]$SkipKill,
-    [string]$BackupDir
+    [string]$BackupDir,
+
+    # ── v2.0 进程清理（Process Guard） ──
+    # 独立动作：给了它就只做进程清理（忽略 -Apply）。off = 卸载守护（等价于 -RestoreProcessMode）。
+    [ValidateSet('off', 'all', 'keep-sync')]
+    [string]$ProcessMode,
+    # 卸载守护（= 恢复原状；该功能不改 WPS 文件，所以「恢复原状」就是卸载守护）
+    [switch]$RestoreProcessMode,
+    # 打印守护状态（模式 / 任务 / 守护进程数 / 心跳 / 上次清理）
+    [switch]$ProcessModeStatus,
+
+    # ── v2.0 备份版本恢复 ──
+    # 列出所有备份（序号 / 时间 / 目录 / 类型 / 模式 / 升级 / 文件数）
+    [switch]$BackupList,
+    # 从指定备份恢复：目录路径 / latest / #N（序号来自 -BackupList）
+    [string]$RestoreBackup,
+    # 与 -RestoreBackup 配合：同时恢复升级服务器地址
+    [switch]$WithUpgrade
 )
 
 $ErrorActionPreference = 'Continue'
@@ -38,6 +81,8 @@ $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $Log   = Join-Path $Base ("portable-" + $Stamp + ".log")
 $Me    = "$env:USERDOMAIN\$env:USERNAME"
 $Fail  = 0
+# 调用外部 exe 的超时（秒）。超过就 kill 并报错，绝不无限等。
+$script:ProcTimeoutSeconds = 30
 
 function Say {
     param([string]$M, [string]$L = 'INFO')
@@ -51,6 +96,427 @@ function Step($t) { Write-Host ""; Say ("=" * 6 + " " + $t) 'STEP' }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
             [Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# ══════════════════════════════════════════════════════════════
+# 0. v2.0 进程清理 / 备份版本恢复（独立入口）
+#    铁律：脚本自己不做窗口检测、不判断「哪些进程算 WPS」—— 一律转调主程序的
+#    --guard-* / --backup-list / --restore-backup；找不到主程序才用
+#    schtasks / taskkill 等价命令，并把每条命令打印出来（可直接复制手敲）。
+# ══════════════════════════════════════════════════════════════
+$RepoRoot      = Split-Path $Base -Parent
+$StateDir      = Join-Path $env:LOCALAPPDATA 'Kingsoft\WpsAutostartKiller'
+$GuardBinExe   = Join-Path $StateDir 'bin\WpsProcessGuard.exe'
+$GuardConfig   = Join-Path $StateDir 'guard.json'
+$GuardState    = Join-Path $StateDir 'guard-state.json'
+$GuardLog      = Join-Path $StateDir 'guard.log'
+$GuardTaskName = 'WpsProcessGuard_' + $env:USERNAME
+
+function Show-Cmd {
+    param([string]$Command)
+    Write-Host ('  > ' + $Command) -ForegroundColor DarkCyan
+    Add-Content $Log ('  > ' + $Command) -Encoding UTF8
+}
+
+function Find-ProjectExe {
+    param([string]$Leaf)
+    $cands = @(
+        (Join-Path $Base $Leaf),
+        (Join-Path $RepoRoot ('dist\' + $Leaf)),
+        (Join-Path $RepoRoot $Leaf),
+        (Join-Path $StateDir ('bin\' + $Leaf))
+    )
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return (Resolve-Path -LiteralPath $c).Path }
+    }
+    return $null
+}
+
+# 定位 WpsProcessGuard.exe：dist → 状态目录 bin → 用 src\WpsProcessGuard.cs 现场编译
+function Get-GuardExe {
+    $hit = Find-ProjectExe 'WpsProcessGuard.exe'
+    if ($hit) { return $hit }
+
+    $cs = @(
+        (Join-Path $RepoRoot 'src\WpsProcessGuard.cs'),
+        (Join-Path $RepoRoot 'assets\WpsProcessGuard.cs')
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $cs) { return $null }
+
+    $csc = @(
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $csc) { Say '未找到 csc.exe，无法现场编译 WpsProcessGuard.exe' 'ERR'; return $null }
+
+    New-Item -ItemType Directory -Path (Split-Path $GuardBinExe -Parent) -Force | Out-Null
+    $cargs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001', ('/out:' + $GuardBinExe), $cs)
+    Say ('编译守护程序: ' + $csc + ' ' + ($cargs -join ' ')) 'STEP'
+    & $csc @cargs 2>&1 | ForEach-Object { Say ('  ' + $_) 'INFO' }
+    if (Test-Path -LiteralPath $GuardBinExe) { return $GuardBinExe }
+    Say '编译失败（见上面的 csc 输出）。也可以先跑 src\build.cmd 生成 dist\WpsProcessGuard.exe。' 'ERR'
+    return $null
+}
+
+# 读一个可能仍被别的进程打开的文件（FileShare.ReadWrite），失败返回空串
+function Read-SharedText {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '' }
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+        $txt = $sr.ReadToEnd()
+        $sr.Dispose(); $fs.Dispose()
+        return $txt
+    } catch {
+        return ''
+    }
+}
+
+# 调用项目自带 exe 并回显它的中文输出。
+# 关键：不能用 StandardOutput.ReadToEnd() 等 EOF —— `--guard-install` 会拉起常驻守护，
+# 守护继承并一直持有输出句柄，ReadToEnd 永远等不到 EOF，整个脚本挂死（QA S1，90s 无返回）。
+# 这里改成 Start-Process -PassThru + 重定向到临时文件 + Wait-Process 超时，超时 kill。
+function Invoke-ProjectExe {
+    param([string]$Exe, [string[]]$Arguments = @(), [int]$TimeoutSeconds = 0)
+    if ($TimeoutSeconds -le 0) { $TimeoutSeconds = $script:ProcTimeoutSeconds }
+
+    $q = @()
+    foreach ($a in $Arguments) { if ($a -match '\s') { $q += ('"' + $a + '"') } else { $q += $a } }
+    Say ('执行: ' + $Exe + ' ' + ($q -join ' ')) 'STEP'
+
+    # 三层保险：
+    #   ① 输出不经过管道 —— 用 .cmd 包装器把 stdout/stderr 重定向到临时文件，
+    #      这样即使守护继承了句柄也不会卡住读取（S1 的根因）；
+    #   ② 用 cmd.exe 起包装器并 -PassThru，拿真实退出码（PS 5.1 的 Start-Process
+    #      一旦加 -RedirectStandard* 就取不到 ExitCode，这是它的已知行为）；
+    #   ③ Wait-Process -Timeout，超时 kill（退出码 124），绝不无限等。
+    $tag     = [guid]::NewGuid().ToString('N')
+    $tempDir = [System.IO.Path]::GetTempPath()
+    $outFile = Join-Path $tempDir ('pag-' + $tag + '.out.txt')
+    $errFile = Join-Path $tempDir ('pag-' + $tag + '.err.txt')
+    $wrapper = Join-Path $tempDir ('pag-' + $tag + '.cmd')
+
+    $cmdLine = '"' + $Exe + '"'
+    if ($q.Count -gt 0) { $cmdLine += ' ' + ($q -join ' ') }
+    $cmdLine += ' > "' + $outFile + '" 2>&1'
+    $lines = @('@echo off', 'chcp 65001 >nul', $cmdLine, 'exit /b %ERRORLEVEL%')
+    try {
+        Set-Content -LiteralPath $wrapper -Value $lines -Encoding Oem -ErrorAction Stop
+    } catch {
+        Say ('生成包装脚本失败: ' + $_.Exception.Message) 'ERR'
+        return 1
+    }
+
+    $p = $null
+    try {
+        $p = Start-Process -FilePath $env:ComSpec -ArgumentList @('/c', ('"' + $wrapper + '"')) `
+                           -PassThru -WindowStyle Hidden -ErrorAction Stop
+    } catch {
+        Say ('启动失败: ' + $_.Exception.Message) 'ERR'
+        Remove-Item -LiteralPath $outFile, $errFile, $wrapper -Force -ErrorAction SilentlyContinue
+        return 1
+    }
+
+    if ($p) { Wait-Process -Id $p.Id -Timeout $TimeoutSeconds -ErrorAction SilentlyContinue }
+
+    $rc = 1
+    if ($p) {
+        $p.Refresh()
+        if (-not $p.HasExited) {
+            Say ('超时 ' + $TimeoutSeconds + ' 秒仍未返回（pid=' + $p.Id + '），已强制结束。' +
+                 '常见原因：被调命令拉起了常驻子进程并占着输出句柄。') 'ERR'
+            try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
+            $rc = 124
+        } else {
+            $code = $null
+            try { $code = $p.ExitCode } catch { $code = $null }
+            if ($null -eq $code) { $code = 1 }
+            $rc = [int]$code
+        }
+    }
+
+    foreach ($f in @($outFile, $errFile)) {
+        foreach ($line in ((Read-SharedText -Path $f) -split "`r?`n")) {
+            if ($line.Trim().Length -eq 0) { continue }
+            Write-Host ('  ' + $line)
+            Add-Content $Log ('  ' + $line) -Encoding UTF8
+        }
+    }
+    Remove-Item -LiteralPath $outFile, $errFile, $wrapper -Force -ErrorAction SilentlyContinue
+
+    if ($rc -eq 124) { return 124 }
+    Say ('退出码: ' + $rc) $(if ($rc -eq 0) { 'OK' } else { 'WARN' })
+    return $rc
+}
+# 原版启动器存档路径：<目录>\<主入口文件名去掉扩展名>.real.exe
+# 例：…\WPS Office\ksolaunch.exe  →  …\WPS Office\ksolaunch.real.exe
+# 绝不能写成 $launcher + '.real.exe'（会拼成 ksolaunch.exe.real.exe，QA S2）。
+function Get-RealLauncherPath {
+    param([string]$Launcher)
+    if (-not $Launcher) { return $null }
+    $dir  = [System.IO.Path]::GetDirectoryName($Launcher)
+    $leaf = [System.IO.Path]::GetFileNameWithoutExtension($Launcher) + '.real.exe'
+    return [System.IO.Path]::Combine($dir, $leaf)
+}
+
+# 原版主入口的基线 SHA256：优先 manifest.originalHash，其次 hash-before.csv 里同名行
+function Get-BaselineLauncherHash {
+    param([string]$BackupDir, [string]$Launcher, $Manifest)
+    if ($Manifest -and $Manifest.OriginalHash) { return [string]$Manifest.OriginalHash }
+    $csv = Join-Path $BackupDir 'hash-before.csv'
+    if (-not (Test-Path -LiteralPath $csv)) { return $null }
+    $leaf = [System.IO.Path]::GetFileName($Launcher)
+    try {
+        foreach ($row in (Import-Csv -LiteralPath $csv -Encoding UTF8)) {
+            if ($row.Path -and ([System.IO.Path]::GetFileName($row.Path) -ieq $leaf)) { return [string]$row.SHA256 }
+        }
+    } catch { }
+    return $null
+}
+
+# 进程清理状态：优先 --guard-status，缺失主程序时用 schtasks / tasklist + 状态文件判读
+function Show-ProcessGuardStatus {
+    Step 'v2.0 进程清理状态'
+    $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
+    if ($killer) { return (Invoke-ProjectExe $killer @('--guard-status')) }
+
+    Say '未找到 WpsAutostartKiller.exe，改用等价命令逐条检查：' 'WARN'
+    Say ('  任务名: ' + $GuardTaskName + '    状态目录: ' + $StateDir) 'INFO'
+    Show-Cmd ('schtasks /query /tn "' + $GuardTaskName + '" /fo LIST')
+    & cmd.exe /c ('schtasks /query /tn "' + $GuardTaskName + '" /fo LIST') 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+    Show-Cmd 'tasklist /fi "imagename eq WpsProcessGuard.exe"'
+    & cmd.exe /c 'tasklist /fi "imagename eq WpsProcessGuard.exe"' 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+    foreach ($f in @($GuardConfig, $GuardState)) {
+        Show-Cmd ('type "' + $f + '"')
+        if (Test-Path -LiteralPath $f) {
+            Get-Content -LiteralPath $f -Encoding UTF8 | ForEach-Object { Write-Host ('  ' + $_) }
+        } else {
+            Say ('  ' + $f + ' 不存在（未安装或已卸载）') 'INFO'
+        }
+    }
+    Show-Cmd ('Get-Content "' + $GuardLog + '" -Tail 10')
+    if (Test-Path -LiteralPath $GuardLog) {
+        Get-Content -LiteralPath $GuardLog -Encoding UTF8 -Tail 10 | ForEach-Object { Write-Host ('  ' + $_) }
+    } else {
+        Say ('  ' + $GuardLog + ' 不存在（守护还没跑过）') 'INFO'
+    }
+    return 0
+}
+
+# 生成守护任务 XML（UTF-16）。LogonTrigger 必须带 <UserId>当前用户</UserId>：
+# 缺了它等于「任意用户登录」触发器，非提权注册会被拒（Access is denied，2026-11-29 本机实测）。
+function New-GuardTaskXml {
+    param([string]$Exe, [string]$Mode, [int]$Grace, [string]$OutFile)
+    $u = "$env:USERDOMAIN\$env:USERNAME"
+    $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>WpsAutostartKiller</Author>
+    <Description>WPS Autostart Killer v2.0.0 — WPS 残留进程清理守护</Description>
+    <URI>\$GuardTaskName</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$u</UserId>
+      <Delay>PT15S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$u</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$Exe</Command>
+      <Arguments>--daemon --mode=$Mode --grace=$Grace</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+    Set-Content -LiteralPath $OutFile -Value $xml -Encoding Unicode
+    return $OutFile
+}
+
+# 安装/切换守护：优先 --guard-install；否则生成 XML + schtasks /create + 启动守护进程
+function Install-ProcessGuard {
+    param([string]$Mode, [switch]$WhatIfOnly)
+    if ($Mode -eq 'off') { return (Uninstall-ProcessGuard -WhatIfOnly:$WhatIfOnly) }
+
+    Step ('v2.0 安装/切换进程清理守护（模式: ' + $Mode + '，宽限 1 秒，可调 0-120）')
+    $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
+    if ($killer) {
+        if ($WhatIfOnly) { Show-Cmd ($killer + ' --guard-install ' + $Mode + ' --grace=1'); return 0 }
+        return (Invoke-ProjectExe $killer @('--guard-install', $Mode, '--grace=1'))
+    }
+
+    Say '未找到 WpsAutostartKiller.exe，改用 schtasks 等价命令（XML 方式，与程序一致）：' 'WARN'
+    $guard = Get-GuardExe
+    if (-not $guard) {
+        Say '缺少 WpsProcessGuard.exe 且无法现场编译，安装中止（任务 XML 模板见手册 13.3.3）。' 'ERR'
+        return 1
+    }
+    $xmlFile = Join-Path $StateDir 'guard-task.xml'
+    $start   = 'Start-Process "' + $guard + '" -ArgumentList "--daemon","--mode=' + $Mode + '","--grace=1" -WindowStyle Hidden'
+    Show-Cmd ('# 1) 生成 UTF-16 任务 XML → ' + $xmlFile)
+    Show-Cmd ('schtasks /create /tn "' + $GuardTaskName + '" /xml "' + $xmlFile + '" /f')
+    Show-Cmd $start
+    Say '别用 schtasks /tr … /sc onlogon 形式：那种写法是「任意用户登录」触发器，非提权会被拒（Access is denied）。' 'INFO'
+    if ($WhatIfOnly) { return 0 }
+
+    New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+    [pscustomobject]@{
+        mode         = $Mode
+        graceSeconds = 1
+        taskName     = $GuardTaskName
+        installedAt  = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        guardExe     = $guard
+        version      = '2.0.0'
+    } | ConvertTo-Json | Set-Content -LiteralPath $GuardConfig -Encoding UTF8
+
+    New-GuardTaskXml -Exe $guard -Mode $Mode -Grace 1 -OutFile $xmlFile | Out-Null
+    Say ('已生成任务 XML: ' + $xmlFile) 'OK'
+    & cmd.exe /c ('schtasks /create /tn "' + $GuardTaskName + '" /xml "' + $xmlFile + '" /f') 2>&1 | ForEach-Object { Write-Host ('  ' + $_); Add-Content $Log ('  ' + $_) -Encoding UTF8 }
+    Start-Process -FilePath $guard -ArgumentList @('--daemon', ('--mode=' + $Mode), '--grace=1') -WindowStyle Hidden
+    Start-Sleep -Milliseconds 800
+    $n = @(Get-Process -Name 'WpsProcessGuard' -ErrorAction SilentlyContinue).Count
+    Say ('守护进程数: ' + $n) $(if ($n -gt 0) { 'OK' } else { 'WARN' })
+    if ($n -gt 0) { return 0 }
+    Say '守护没有起来：任务若已注册会在下次登录时启动，也可以手工执行上面的 Start-Process。' 'WARN'
+    return 1
+}
+
+# 卸载守护 = 恢复原状（不恢复任何 WPS 文件，因为该功能本来就不改 WPS）
+function Uninstall-ProcessGuard {
+    param([switch]$WhatIfOnly)
+    Step 'v2.0 卸载进程清理守护（= 恢复原状）'
+    $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
+    if ($killer) {
+        if ($WhatIfOnly) { Show-Cmd ($killer + ' --guard-uninstall'); return 0 }
+        $rc = Invoke-ProjectExe $killer @('--guard-uninstall')
+        Say '说明：该操作只删除守护任务与配置，不写 WPS 目录、不改注册表，所以「恢复原状」到此结束。' 'INFO'
+        return $rc
+    }
+
+    Say '未找到 WpsAutostartKiller.exe，改用等价命令：' 'WARN'
+    foreach ($c in @(
+        ('schtasks /end /tn "' + $GuardTaskName + '"'),
+        ('schtasks /delete /tn "' + $GuardTaskName + '" /f'),
+        'taskkill /f /im WpsProcessGuard.exe'
+    )) {
+        Show-Cmd $c
+        if ($WhatIfOnly) { continue }
+        & cmd.exe /c $c 2>&1 | ForEach-Object { Write-Host ('  ' + $_); Add-Content $Log ('  ' + $_) -Encoding UTF8 }
+    }
+    if ($WhatIfOnly) { return 0 }
+    foreach ($f in @($GuardConfig, $GuardState)) {
+        if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; Say ('已删除 ' + $f) 'OK' }
+    }
+    Say ('保留 ' + $GuardLog + '（审计）与 ' + $GuardBinExe + '（下次安装免复制）') 'INFO'
+    return 0
+}
+
+# 备份清单：优先 --backup-list，缺失主程序时现场枚举（口径与 BackupInfo 一致）
+function Show-BackupList {
+    Step 'v2.0 备份清单'
+    $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
+    if ($killer) { return (Invoke-ProjectExe $killer @('--backup-list')) }
+
+    Say '未找到 WpsAutostartKiller.exe，用等价命令枚举（序号口径与 CLI 一致，1 起）：' 'WARN'
+    Show-Cmd 'Get-ChildItem <exe 所在目录> -Directory | Where-Object { $_.Name -like "backup-*" -or $_.Name -like "upgrade-backup-*" } | Sort-Object Name -Descending'
+    $dirs = @()
+    foreach ($root in @((Join-Path $RepoRoot 'dist'), $RepoRoot, $Base)) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        $dirs += Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+                 Where-Object { $_.Name -like 'backup-*' -or $_.Name -like 'upgrade-backup-*' }
+    }
+    $dirs = $dirs | Sort-Object Name -Descending
+    if (-not $dirs) { Say '没有找到 backup-* / upgrade-backup-* 目录（可能还没备份过）' 'WARN'; return 1 }
+
+    $i = 0
+    foreach ($d in $dirs) {
+        $i++
+        $kind = 'full'
+        if ($d.Name -like 'upgrade-backup-*') { $kind = 'upgrade' }
+        $mode = '-'
+        $created = $d.Name
+        $man = Join-Path $d.FullName 'manifest.json'
+        if (Test-Path -LiteralPath $man) {
+            $txt = Get-Content -LiteralPath $man -Raw -Encoding UTF8
+            $m1 = [regex]::Match($txt, '"modeAtBackup"\s*:\s*"([^"]*)"')
+            if ($m1.Success) { $mode = $m1.Groups[1].Value }
+            $m2 = [regex]::Match($txt, '"createdAt"\s*:\s*"([^"]*)"')
+            if ($m2.Success) { $created = $m2.Groups[1].Value }
+        }
+        $files = @(Get-ChildItem -LiteralPath $d.FullName -File -Recurse -ErrorAction SilentlyContinue)
+        $sum = ($files | Measure-Object -Property Length -Sum).Sum
+        if ($null -eq $sum) { $sum = 0 }
+        $line = '  #{0}  {1}  [{2}]  进程清理={3}  文件 {4} 个 / {5:N1} MB  {6}' -f $i, $created, $kind, $mode, $files.Count, ($sum / 1MB), $d.FullName
+        Write-Host $line
+        Add-Content $Log $line -Encoding UTF8
+    }
+    Show-Cmd 'WpsAutostartKiller.exe --backup-list    # 主程序放在 exe 同目录时改用这条'
+    return 0
+}
+
+# 从指定备份恢复：优先 --restore-backup；缺失主程序时只打印手工命令（不自己实现恢复逻辑）
+function Restore-BackupVersion {
+    param([string]$Spec, [switch]$WhatIfOnly)
+    if ($Spec -match '^\d+$') { $Spec = '#' + $Spec }
+    Step ('v2.0 从备份恢复（目标: ' + $Spec + '）')
+
+    $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
+    if ($killer) {
+        $a = @('--restore-backup', $Spec)
+        if ($WithUpgrade) { $a += '--with-upgrade' }
+        if ($WhatIfOnly) {
+            # 打印成可直接粘进 PowerShell 的形态：#N 必须带引号，否则 # 会被当成注释
+            $shown = ($a | ForEach-Object { if ($_ -match '[\s#]') { "'" + $_ + "'" } else { $_ } }) -join ' '
+            $exeShown = $killer
+            if ($exeShown -match '\s') { $exeShown = '"' + $exeShown + '"' }
+            Show-Cmd ($exeShown + ' ' + $shown)
+            return 0
+        }
+        return (Invoke-ProjectExe $killer $a)
+    }
+
+    Say '未找到 WpsAutostartKiller.exe：恢复流程涉及 ACL / 替身文件 / 计划任务 / 服务 / 注册表，' 'WARN'
+    Say '脚本不自己实现这些步骤（避免与主程序双实现漂移）。请按 docs\手动操作手册.md 手工执行：' 'WARN'
+    Show-Cmd 'Get-ChildItem ..\dist -Directory | Where-Object { $_.Name -like "backup-*" } | Sort-Object Name -Descending'
+    Show-Cmd 'Get-Content "<备份目录>\manifest.json" -Raw'
+    Show-Cmd '# 第 9 章 9.1 解 DENY → 9.2 还原 ksolaunch.exe → 9.3 重建任务 → 9.4 恢复服务 → 9.5 复核'
+    Show-Cmd '# 进程清理部分见第 14 章：按 manifest 的 processGuard[0].modeAtBackup 重装或卸载守护'
+    if ($WithUpgrade) { Show-Cmd '# 升级地址见第 12 章 12.6（--with-upgrade 等价于「恢复升级」）' }
+    Say '缺少主程序，恢复未执行。' 'ERR'
+    return 2
+}
 
 # ══════════════════════════════════════════════════════════════
 # 1. 自动探测安装布局
@@ -338,8 +804,58 @@ public static class IconGrab
 # ══════════════════════════════════════════════════════════════
 # 4. 主流程
 # ══════════════════════════════════════════════════════════════
-Say ("模式: " + $(if ($Restore) { '恢复原装' } elseif ($Apply) { '执行封锁' } else { '仅检测' }) + $(if ($DryRun) { ' (演练)' } else { '' }))
+$modeText = '仅检测'
+if ($Restore) { $modeText = '恢复原装' }
+elseif ($Apply) { $modeText = '执行封锁' }
+if ($ProcessModeStatus) { $modeText = '进程清理状态' }
+if ($BackupList) { $modeText = '备份清单' }
+if ($RestoreBackup) { $modeText = '从备份恢复' }
+if ($RestoreProcessMode -and -not $Restore -and -not $ProcessModeStatus) { $modeText = '卸载进程清理守护' }
+if ($ProcessMode) { $modeText = '进程清理（' + $ProcessMode + '）' }
+Say ("模式: " + $modeText + $(if ($DryRun) { ' (演练)' } else { '' }))
 Say ("用户: $Me    管理员: $isAdmin")
+
+# ── v2.0 参数校验 ──
+if ($WithUpgrade -and -not $RestoreBackup) {
+    Say '「-WithUpgrade」只能与「-RestoreBackup」一起使用' 'ERR'
+    exit 2
+}
+
+# ── v2.0 独立动作：这些动作不需要探测 WPS 布局，先处理完直接退出 ──
+if ($ProcessModeStatus) {
+    $rc = Show-ProcessGuardStatus
+    Say ("日志: " + $Log)
+    exit $rc
+}
+if ($BackupList) {
+    $rc = Show-BackupList
+    Say ("日志: " + $Log)
+    exit $rc
+}
+if ($RestoreBackup) {
+    if ($DryRun) { $rc = Restore-BackupVersion -Spec $RestoreBackup -WhatIfOnly }
+    else { $rc = Restore-BackupVersion -Spec $RestoreBackup }
+    Say ("日志: " + $Log)
+    exit $rc
+}
+# -ProcessMode 是独立动作（v2.0 冻结语义）：只做进程清理，忽略 -Apply。
+# 以前写成「必须与 -Apply 一起用」，结果只想装守护的人把「关闭自启」也一起做了（QA S3）。
+if ($ProcessMode) {
+    if ($Apply) {
+        Say '检测到 -ProcessMode：本次只处理进程清理，已忽略 -Apply，不会执行「关闭自启」。' 'WARN'
+        Say '  想同时封锁请分两步：先 .\WPS-Autostart-Portable.ps1 -Apply，再 .\WPS-Autostart-Portable.ps1 -ProcessMode all' 'WARN'
+    }
+    if ($DryRun) { $rc = Install-ProcessGuard -Mode $ProcessMode -WhatIfOnly }
+    else { $rc = Install-ProcessGuard -Mode $ProcessMode }
+    Say ("日志: " + $Log)
+    exit $rc
+}
+if ($RestoreProcessMode -and -not $Restore) {
+    if ($DryRun) { $rc = Uninstall-ProcessGuard -WhatIfOnly }
+    else { $rc = Uninstall-ProcessGuard }
+    Say ("日志: " + $Log)
+    exit $rc
+}
 
 Step "探测 WPS 安装布局"
 $layouts = @(Get-WpsLayout)
@@ -385,14 +901,60 @@ if ($Restore) {
         }
         Say ("解除锁定: " + $f) 'OK'
     }
-    if ($man.Launcher -and (Test-Path ($man.Launcher + '.real.exe'))) {
-        $real = $man.Launcher + '.real.exe'
-        if (-not $DryRun) {
-            icacls $man.Launcher /remove:d "$Me" 2>&1 | Out-Null
-            Remove-Item $man.Launcher -Force -ErrorAction SilentlyContinue
-            Rename-Item $real -NewName (Split-Path $man.Launcher -Leaf) -ErrorAction SilentlyContinue
+    # ── 还原主入口：ksolaunch.exe ← ksolaunch.real.exe ──
+    # v2.0 修（QA S2）：① 路径必须用「目录 + 文件名去扩展名 + .real.exe」拼，不能 $launcher + '.real.exe'；
+    #                  ② .real 上常残留 DENY(W,D)，改名/删除前先对 目录 + 两个文件 解 DENY；
+    #                  ③ 复位后比对 SHA256（manifest.originalHash / hash-before.csv）。
+    $launcher = $man.Launcher
+    if (-not $launcher -and $layouts) { $launcher = $layouts[0].LauncherRoot }
+    if ($launcher) {
+        $real = Get-RealLauncherPath -Launcher $launcher
+        $dir  = [System.IO.Path]::GetDirectoryName($launcher)
+        Say ("主入口      : " + $launcher) 'INFO'
+        Say ("原版存档    : " + $real + "   存在=" + (Test-Path -LiteralPath $real)) 'INFO'
+
+        if ($DryRun) {
+            Say ("[演练] 解 DENY: " + $dir + " / " + $launcher + " / " + $real) 'WARN'
+            Say ("[演练] 删守卫壳 + 改名: " + $real + " → " + $launcher) 'WARN'
+        } elseif (Test-Path -LiteralPath $real) {
+            foreach ($p in @($dir, $launcher, $real)) {
+                if (-not $p) { continue }
+                if (-not (Test-Path -LiteralPath $p)) { continue }
+                icacls "$p" /remove:d "$Me" 2>&1 | Out-Null
+                icacls "$p" /remove:d "$env:USERNAME" 2>&1 | Out-Null
+            }
+            Say "已移除 DENY（目录 + 主入口 + 原版存档）" 'OK'
+
+            try { Remove-Item -LiteralPath $launcher -Force -ErrorAction Stop }
+            catch { Say ("删除守卫壳失败: " + $_.Exception.Message) 'WARN' }
+            try {
+                Move-Item -LiteralPath $real -Destination $launcher -Force -ErrorAction Stop
+                Say ("原版启动器已复位: " + $real + " → " + $launcher) 'OK'
+            } catch {
+                Say ("改名失败（多半是 DENY 没解干净或文件被占用）: " + $_.Exception.Message) 'ERR'
+                $Fail++
+            }
+        } else {
+            Say "原版存档不存在 —— 可能已经是原版，或这份备份里没有它（跳过改名）" 'WARN'
         }
-        Say "原版启动器已复位" 'OK'
+
+        if (-not $DryRun -and (Test-Path -LiteralPath $launcher)) {
+            $base = Get-BaselineLauncherHash -BackupDir $BackupDir -Launcher $launcher -Manifest $man
+            $now  = (Get-FileHash -LiteralPath $launcher -Algorithm SHA256).Hash
+            Say ("当前 SHA256 : " + $now) 'INFO'
+            if ($base) {
+                Say ("基线 SHA256 : " + $base) 'INFO'
+                if ($now -ieq $base) { Say "SHA256 一致 ✔ 主入口已还原为原版" 'OK' }
+                else {
+                    Say "SHA256 不一致 ✘ 主入口可能仍是守卫壳，或被 WPS 升级替换过" 'ERR'
+                    $Fail++
+                }
+            } else {
+                Say "备份里没有 originalHash / hash-before.csv 基线，无法比对（老备份属正常）" 'WARN'
+            }
+        }
+    } else {
+        Say "manifest 里没有 launcherRoot，现场也没探测到主入口 —— 跳过主入口还原" 'WARN'
     }
     foreach ($x in Get-ChildItem $BackupDir -Filter '*.xml' -ErrorAction SilentlyContinue) {
         if ($DryRun) { Say ("[演练] 重建任务 " + $x.BaseName) 'WARN'; continue }
@@ -404,8 +966,18 @@ if ($Restore) {
         sc.exe config $s.Name start= $s.OriginalStartMode 2>&1 | Out-Null
         Say ("服务 " + $s.Name + " 恢复为 " + $s.OriginalStartMode) 'OK'
     }
-    Write-Host ""; Say "恢复完成。建议重启一次。" 'OK'
-    exit 0
+    # v2.0：-Restore 同时带 -RestoreProcessMode 时，顺带卸载守护（该功能不改 WPS 文件，卸载即原状）
+    if ($RestoreProcessMode) {
+        if ($DryRun) { Uninstall-ProcessGuard -WhatIfOnly | Out-Null }
+        else { Uninstall-ProcessGuard | Out-Null }
+    }
+    Write-Host ""
+    if ($Fail -eq 0) {
+        Say "恢复完成。建议重启一次。" 'OK'
+        exit 0
+    }
+    Say ("恢复完成，但有 $Fail 个失败项（见上面的 ERR），请按提示处理后重跑。") 'WARN'
+    exit 1
 }
 
 # ── 仅检测 ──
@@ -570,3 +1142,5 @@ if ($Fail -eq 0) { Say "完成，0 失败项。" 'OK' } else { Say ("完成，$F
 Say ("备份: " + $BackupDir)
 Say ("日志: " + $Log)
 Say "回滚: .\WPS-Autostart-Portable.ps1 -Restore"
+Say "进程清理（独立动作）: .\WPS-Autostart-Portable.ps1 -ProcessMode all|keep-sync|off"
+Say "查看守护状态:         .\WPS-Autostart-Portable.ps1 -ProcessModeStatus"
