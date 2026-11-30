@@ -6,6 +6,7 @@
 //  用法：
 //    WpsProcessGuard.exe --daemon --mode=all|keep-sync [--grace=1] [--root=PATH]
 //    WpsProcessGuard.exe --once   --mode=all|keep-sync [--grace=1]
+//    WpsProcessGuard.exe --auto   [--mode=all|keep-sync] [--grace=1] [--ui-wait=0]
 //    WpsProcessGuard.exe --status
 //    WpsProcessGuard.exe --selftest
 //
@@ -35,7 +36,7 @@ namespace WpsAutostartKiller
     internal static class GuardProgram
     {
         // ── 版本 ──
-        private const string Version = "2.0.0";
+        private const string Version = "2.0.1";
 
         // ── 进程名表（契约 §3.3；顺序即清理顺序）──
         private static readonly string[] EditorNames = new string[]
@@ -96,6 +97,9 @@ namespace WpsAutostartKiller
         private static string _lastKilledList = "";
         private static string _lastKept = "";
         private static string _lastFailed = "";
+        private static string _phase = "";          // monitoring / cleaning / exited（--auto 与 --daemon 用）
+        private static DateTime _lastExitAt = DateTime.MinValue;
+        private static string _lastExitReason = "";
         private static bool _uiNow = false;
 
         // ── 输出 ──
@@ -119,6 +123,7 @@ namespace WpsAutostartKiller
             string cmd = "";
             string modeArg = null;
             int graceArg = -1;
+            int uiWaitArg = -1;
             string rootArg = null;
 
             if (args != null)
@@ -135,6 +140,12 @@ namespace WpsAutostartKiller
                         if (int.TryParse(a.Substring(8).Trim(), out g)) graceArg = g;
                         continue;
                     }
+                    if (low.StartsWith("--ui-wait=", StringComparison.Ordinal))
+                    {
+                        int uw;
+                        if (int.TryParse(a.Substring(10).Trim(), out uw)) uiWaitArg = uw;
+                        continue;
+                    }
                     if (low.StartsWith("--root=", StringComparison.Ordinal)) { rootArg = a.Substring(7).Trim().Trim('"'); continue; }
                     if (cmd.Length == 0) cmd = low.TrimStart('-', '/');
                 }
@@ -143,6 +154,7 @@ namespace WpsAutostartKiller
             if (cmd == "selftest") return DoSelfTest(rootArg);
             if (cmd == "status") return DoStatus();
             if (cmd == "once") return DoOnce(modeArg, graceArg);
+            if (cmd == "auto") return DoAuto(modeArg, graceArg, uiWaitArg);
             if (cmd == "daemon") return DoDaemon(modeArg, graceArg, rootArg);
 
             Write(Usage());
@@ -157,6 +169,7 @@ namespace WpsAutostartKiller
             sb.AppendLine("用法：");
             sb.AppendLine("  WpsProcessGuard.exe --daemon --mode=all|keep-sync [--grace=1] [--root=PATH]");
             sb.AppendLine("  WpsProcessGuard.exe --once   --mode=all|keep-sync [--grace=1]");
+            sb.AppendLine("  WpsProcessGuard.exe --auto   [--mode=all|keep-sync] [--grace=1] [--ui-wait=0]");
             sb.AppendLine("  WpsProcessGuard.exe --status");
             sb.AppendLine("  WpsProcessGuard.exe --selftest");
             sb.AppendLine();
@@ -762,6 +775,9 @@ namespace WpsAutostartKiller
                 sb.Append(",\"lastGone\":").Append(_lastGone);
                 sb.Append(",\"lastKept\":\"").Append(J(_lastKept)).Append("\"");
                 sb.Append(",\"lastFailed\":\"").Append(J(_lastFailed)).Append("\"");
+                sb.Append(",\"phase\":\"").Append(J(_phase)).Append("\"");
+                sb.Append(",\"lastExitAt\":\"").Append(T(_lastExitAt)).Append("\"");
+                sb.Append(",\"lastExitReason\":\"").Append(J(_lastExitReason)).Append("\"");
                 sb.Append(",\"heartbeat\":\"").Append(T(DateTime.Now)).Append("\"");
                 sb.Append("}");
 
@@ -1278,6 +1294,216 @@ namespace WpsAutostartKiller
             return (st.Failed.Count == 0 && left == 0) ? 0 : 1;
         }
 
+        // ════════════════════════════════════════════════════════════════
+        //  --auto（v2.0.1 按需守护）
+        //
+        //  一次生命周期 = 一次「WPS 会话」的守夜人：
+        //    · WPS 开着      → 每秒监控，关窗满 grace 后清理 → 退出；
+        //    · WPS 没开有残留 → 等 grace 后补清 → 退出（short-session 漏网补刀）；
+        //    · WPS 没开没残留 → 立即退出，且不写 state / 不写日志 ——
+        //      它每分钟会被计划任务唤醒一次，刷盘会把审计日志淹掉。
+        //  单实例：拿不到 Local\WpsAutostartKiller.Guard 就直接退出（已有实例在管）。
+        //  拉起方式：守卫壳启动钩子（点图标时立即）+ 计划任务每 1 分钟兜底。
+        // ════════════════════════════════════════════════════════════════
+        private static int DoAuto(string modeArg, int graceArg, int uiWaitArg)
+        {
+            string mode = NormalizeMode(modeArg, true);
+            if (mode == null || mode == "off") mode = NormalizeMode(null, false);
+            if (mode == null || mode == "off") mode = "all";   // 缺省 all
+            _mode = mode;
+            _grace = ClampGrace(graceArg);
+            int uiWait = uiWaitArg;
+            if (uiWait < 0) uiWait = 0;
+            if (uiWait > 120) uiWait = 120;
+
+            Mutex mutex = null;
+            bool created = false;
+            try { mutex = new Mutex(true, @"Local\WpsAutostartKiller.Guard", out created); }
+            catch { created = true; }
+            if (!created) return 0;   // 已有实例在管
+
+            List<string> roots = CollectRoots(null);
+            bool keepSync = string.Equals(_mode, "keep-sync", StringComparison.OrdinalIgnoreCase);
+
+            DateTime started = DateTime.Now;
+            DateTime startupCap = started.AddSeconds(MaxStartupWait);   // 启动宽限总上限 40s
+            _started = started;
+
+            // ────────────────────────────────────────────────────────
+            //  启动宽限（发布阻断项 B2 的修复）
+            //
+            //  事故：守卫壳先拉起守护、再转发给 wpsoffice.exe。本机实测 WPS 要 ~3.8s 才出窗口，
+            //  这期间「有进程、无可见窗口」是【正常启动态】，旧逻辑却把它判成残留，
+            //  于是 --auto 立刻清理，把正在启动的 wpsoffice/wpscloudsvr/wps 杀掉 → 用户点图标闪退。
+            //
+            //  现在的判定：
+            //    a) --ui-wait=N（守卫壳传 20s）：先等 UI 最多 N 秒，500ms 轮询，出 UI 即转监控；
+            //    b) 无 UI 但有目标进程，且【任一目标 StartTime 距今 < 20s】⇒ 判为「启动中」，
+            //       把截止时间延长到「该进程启动时刻 + 20s」，但整体不超过本次 --auto 启动后 40s；
+            //       等待期间出 UI 即转监控，超时仍无 UI 才按残留清理；
+            //    c) 无 UI 且无目标：ui-wait=0 时立即退出（保持「WPS 不在就没有常驻进程」）；
+            //       ui-wait>0 时先等满 N 秒（等用户把 WPS 点起来），再退。
+            //  一句话：只要目标进程「很年轻」，就认为它还在长身体，不杀。
+            // ────────────────────────────────────────────────────────
+
+            bool ui = false;
+            if (uiWait > 0)
+            {
+                Log("[AUTO] mode=" + _mode + " grace=" + _grace + " ui=waiting budget=" + uiWait + "s pid=" + OwnPid);
+                ui = WaitForUi(roots, started.AddSeconds(uiWait));
+            }
+            else
+            {
+                ui = UiAlive(roots);
+            }
+            _uiNow = ui;
+
+            // 启动中的年轻进程：反复评估直到「出 UI」或「都变老」或「到达 40s 上限」
+            while (!ui)
+            {
+                int left = CountLeft(roots, keepSync);
+                if (left == 0) break;
+
+                double youngest = YoungestTargetAgeSeconds(roots, keepSync);
+                if (youngest >= YoungStartSeconds) break;   // 全是老进程 ⇒ 确实是残留
+
+                DateTime byProc = DateTime.Now.AddSeconds(YoungStartSeconds - youngest + 0.5);
+                DateTime deadline = byProc < startupCap ? byProc : startupCap;
+                if (deadline <= DateTime.Now) break;        // 已到总上限
+
+                Log("[AUTO] ui=waiting-young youngest=" + ((int)youngest) + "s residual=" + left
+                    + " deadline=" + deadline.ToString("HH:mm:ss"));
+                ui = WaitForUi(roots, deadline);
+            }
+            _uiNow = ui;
+
+            if (!ui)
+            {
+                int left = CountLeft(roots, keepSync);
+                if (left == 0)
+                {
+                    if (uiWait == 0)
+                    {
+                        // 无 UI 无残留、也不需要等待 ⇒ 毫秒级退出，不写 state、不写日志
+                        return 0;
+                    }
+                    _phase = "exited";
+                    _lastExitAt = DateTime.Now;
+                    _lastExitReason = "no-ui-no-target";
+                    WriteState();
+                    Log("[EXIT] auto reason=no-ui-no-target waited=" + ElapsedSeconds(started) + "s killed=0");
+                    return 0;
+                }
+
+                // 真有残留（进程都已“成年”）⇒ 等 grace 后清理
+                Log("[AUTO] mode=" + _mode + " grace=" + _grace + " ui=idle residual=" + left + " pid=" + OwnPid);
+                if (_grace > 0) Thread.Sleep(_grace * 1000);
+
+                _phase = "cleaning";
+                WriteState();
+                int n = Cleanup("residual-on-demand", roots);
+
+                _phase = "exited";
+                _lastExitAt = DateTime.Now;
+                _lastExitReason = "residual-on-demand";
+                WriteState();
+                Log("[EXIT] auto reason=residual-on-demand waited=" + ElapsedSeconds(started) + "s killed=" + n);
+                return 0;
+            }
+
+            // ── 监控阶段：WPS 开着就陪着，关窗满 grace 清理后退出 ──
+            _sawUi = true;
+            _phase = "monitoring";
+            WriteState();
+            Log("[AUTO] ui=monitoring waited=" + ElapsedSeconds(started) + "s pid=" + OwnPid);
+
+            DateTime lastAlive = DateTime.Now;
+            int tick = 0;
+            while (true)
+            {
+                Thread.Sleep(1000);
+                tick++;
+                try
+                {
+                    DateTime now = DateTime.Now;
+                    bool still = UiAlive(roots);
+                    _uiNow = still;
+                    if (still) { lastAlive = now; _sawUi = true; }
+                    if (tick % 5 == 0) WriteState();
+                    if (!still && (now - lastAlive).TotalSeconds >= _grace) break;
+                }
+                catch (Exception ex) { Log("[ERROR] auto tick: " + ex.Message); }
+            }
+
+            _phase = "cleaning";
+            WriteState();
+            int killed = Cleanup("ui-closed", roots);
+
+            _phase = "exited";
+            _lastExitAt = DateTime.Now;
+            _lastExitReason = "ui-closed";
+            WriteState();
+            Log("[EXIT] auto reason=ui-closed waited=" + ElapsedSeconds(started) + "s killed=" + killed);
+            return 0;
+        }
+
+        // 启动宽限参数：目标进程「年轻」的定义与总等待上限
+        private const int YoungStartSeconds = 20;
+        private const int MaxStartupWait = 40;
+
+        /// <summary>500ms 轮询等 UI，直到出现或到 until；返回是否出现过 UI。</summary>
+        private static bool WaitForUi(List<string> roots, DateTime until)
+        {
+            while (true)
+            {
+                try { if (UiAlive(roots)) return true; }
+                catch { }
+                if (DateTime.Now >= until) return false;
+                int rest = (int)(until - DateTime.Now).TotalMilliseconds;
+                Thread.Sleep(rest > 500 ? 500 : (rest > 0 ? rest : 0));
+                if (DateTime.Now >= until)
+                {
+                    try { return UiAlive(roots); }
+                    catch { return false; }
+                }
+            }
+        }
+
+        /// <summary>目标进程里最年轻的那个的「年龄」（秒）；没有目标返回 double.MaxValue。</summary>
+        private static double YoungestTargetAgeSeconds(List<string> roots, bool keepSync)
+        {
+            double youngest = double.MaxValue;
+            KillSet ks = CollectTargets(roots, keepSync);
+            Dictionary<int, int> parents = SnapshotParents();
+            HashSet<int> clouds = new HashSet<int>();
+            if (keepSync)
+            {
+                foreach (Item it in ks.Kept)
+                    if (NameIn(CloudNames, it.Name)) clouds.Add(it.Pid);
+            }
+            foreach (Item it in ks.Targets)
+            {
+                if (keepSync && DescendsFromCloud(it.Pid, parents, clouds)) continue;
+                try
+                {
+                    using (Process p = Process.GetProcessById(it.Pid))
+                    {
+                        double age = (DateTime.Now - p.StartTime).TotalSeconds;
+                        if (age < youngest) youngest = age;
+                    }
+                }
+                catch { /* 拿不到启动时间：不把它当成“年轻”，避免误拖 40s */ }
+            }
+            return youngest;
+        }
+
+        private static string ElapsedSeconds(DateTime started)
+        {
+            int s = (int)(DateTime.Now - started).TotalSeconds;
+            if (s < 0) s = 0;
+            return s.ToString();
+        }
+
         private static string NormalizeMode(string modeArg, bool required)
         {
             string m = (modeArg ?? "").Trim().ToLowerInvariant();
@@ -1347,6 +1573,9 @@ namespace WpsAutostartKiller
             sb.AppendLine("lastReason     : " + (raw.Length == 0 ? "-" : JsonGet(raw, "lastCleanupReason")));
             sb.AppendLine("lastKilled     : " + (raw.Length == 0 ? "-" : JsonGet(raw, "lastKilled")));
             sb.AppendLine("lastKept       : " + (raw.Length == 0 ? "-" : JsonGet(raw, "lastKept")));
+            sb.AppendLine("phase          : " + (raw.Length == 0 ? "-" : JsonGet(raw, "phase")));
+            sb.AppendLine("lastExitAt     : " + (raw.Length == 0 ? "-" : JsonGet(raw, "lastExitAt")));
+            sb.AppendLine("lastExitReason : " + (raw.Length == 0 ? "-" : JsonGet(raw, "lastExitReason")));
             sb.AppendLine();
             sb.AppendLine("--- guard-state.json ---");
             sb.AppendLine(raw.Length == 0 ? "(缺失)" : raw);

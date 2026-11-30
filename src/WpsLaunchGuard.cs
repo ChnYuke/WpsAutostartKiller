@@ -37,6 +37,46 @@ internal static class WpsLaunchGuard
         return false;
     }
 
+    // ── 按需守护启动钩子（v2.0.1）────────────────────────────────
+    // 点图标启动 WPS 是最可靠的「WPS 要开了」信号：这里异步拉起 WpsProcessGuard.exe --auto，
+    // 让它立刻开始监控，不必等计划任务那 1 分钟轮询。
+    //
+    // ★ 必须带 --ui-wait=20：本机实测 WPS 从进程起来到出窗口要约 3.8 秒，这段时间
+    //   「有进程、无可见窗口」是正常启动态。不带 ui-wait 的话 --auto 会把它当残留清掉，
+    //   用户看到的就是「点图标 WPS 闪退」（B2 事故）。这 20 秒就是启动宽限。
+    //
+    // 三条硬要求：不等待、不继承标准句柄（UseShellExecute=true）、任何异常都吞掉 ——
+    // 守卫壳的第一职责永远是「把 WPS 正常打开」，绝不能因为守护起不来而影响启动。
+    private static void TryStartGuard()
+    {
+        try
+        {
+            string root = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                @"Kingsoft\WpsAutostartKiller");
+            string cfg = Path.Combine(root, "guard.json");
+            string exe = Path.Combine(root, @"bin\WpsProcessGuard.exe");
+            if (!File.Exists(cfg) || !File.Exists(exe)) return;
+
+            var psi = new ProcessStartInfo(exe, "--auto --ui-wait=20")
+            {
+                UseShellExecute = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            var p = Process.Start(psi);
+            if (p != null)
+            {
+                Log("GUARD-START pid=" + p.Id + " args=[--auto --ui-wait=20]");
+                p.Dispose();
+            }
+            else Log("GUARD-START pid=?");
+        }
+        catch (Exception ex)
+        {
+            Log("GUARD-START-FAIL " + ex.Message);
+        }
+    }
+
     private static string LogPath
     {
         get
@@ -72,6 +112,9 @@ internal static class WpsLaunchGuard
             Log("BLOCKED  args=[" + joined + "]");
             return 0;   // 静默丢弃更新/自启请求
         }
+
+        // v2.0.1：正常启动分支才拉起按需守护 —— 点图标是「WPS 就要起来」最可靠的信号。
+        TryStartGuard();
 
         string dir = null;
         try { dir = Path.GetDirectoryName(typeof(WpsLaunchGuard).Assembly.Location); }

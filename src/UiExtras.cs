@@ -21,13 +21,133 @@ using System.Windows.Forms;
 namespace WpsAutostartKiller
 {
     // ════════════════════════════════════════════════════════════════
+    //  关闭自启 —— 两模式选择（v2.0.1）
+    //  all       ：现有全部行为（任务/服务/Run/守卫壳/ACL）
+    //  keep-cloud：跳过云同步与云盘相关的任务、Run 项、服务、目录锁
+    // ════════════════════════════════════════════════════════════════
+    internal sealed class AutostartForm : Form
+    {
+        private readonly Action<string> _log;
+        private RadioButton _rbAll, _rbKeepCloud;
+        private Label _lblAll, _lblKeep;
+
+        /// <summary>确认后的模式：all | keep-cloud。</summary>
+        public string SelectedMode = Killer.AutostartAll;
+
+        public AutostartForm(Action<string> log)
+        {
+            _log = log;
+            InitializeUi();
+        }
+
+        private void InitializeUi()
+        {
+            Text = "关闭 WPS 自启（选择模式）";
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            ClientSize = new Size(660, 400);
+            Font = new Font("Microsoft YaHei UI", 9f);
+            BackColor = Color.FromArgb(246, 247, 249);
+
+            Label intro = new Label();
+            intro.Location = new Point(14, 10);
+            intro.Size = new Size(630, 38);
+            intro.ForeColor = Color.FromArgb(70, 76, 84);
+            intro.Text = "两种模式的恢复方式完全相同（『恢复原装』按备份还原服务、任务与 Run 项）。\r\n" +
+                         "区别只在于：要不要连云同步与云盘的自启一起关掉。";
+            Controls.Add(intro);
+
+            GroupBox g = new GroupBox();
+            g.Text = "自启模式";
+            g.Location = new Point(12, 52);
+            g.Size = new Size(636, 270);
+            Controls.Add(g);
+
+            _rbAll = new RadioButton();
+            _rbAll.Location = new Point(16, 26);
+            _rbAll.Size = new Size(320, 24);
+            _rbAll.Text = "关闭全部 WPS 自启（推荐）";
+            _rbAll.Checked = true;
+            g.Controls.Add(_rbAll);
+
+            _lblAll = new Label();
+            _lblAll.Location = new Point(36, 52);
+            _lblAll.Size = new Size(584, 56);
+            _lblAll.ForeColor = Color.FromArgb(70, 76, 84);
+            _lblAll.Text = "关：计划任务（含云同步任务）、Run/RunOnce 中的 WPS 项、主入口换守卫壳、载荷 ACL、\r\n" +
+                          "    wpscloudsvr 服务设为 Disabled 并停止、锁死云更新目录。\r\n" +
+                          "留：无（这是 v2.0 的原有行为）。";
+            g.Controls.Add(_lblAll);
+
+            _rbKeepCloud = new RadioButton();
+            _rbKeepCloud.Location = new Point(16, 122);
+            _rbKeepCloud.Size = new Size(320, 24);
+            _rbKeepCloud.Text = "保留云同步与云盘自启";
+            g.Controls.Add(_rbKeepCloud);
+
+            _lblKeep = new Label();
+            _lblKeep.Location = new Point(36, 148);
+            _lblKeep.Size = new Size(584, 100);
+            _lblKeep.ForeColor = Color.FromArgb(70, 76, 84);
+            _lblKeep.Text = "关：更新器任务、非云 Run 项、主入口换守卫壳、载荷 ACL（WPS 仍不能自启）。\r\n" +
+                           "留：名称/命令含云标记（wpscloud / cloudfiles / qing / 金山文档 / 云盘 / 云同步）的任务与 Run 项、\r\n" +
+                           "    wpscloudsvr 服务（启动类型与状态一律不动）、wpscloudsvr.exe / wpscloudlaunch.exe 进程、\r\n" +
+                           "    WPS Cloud Files\\update 目录（不锁，云组件仍可自更新）。";
+            g.Controls.Add(_lblKeep);
+
+            Button ok = new Button();
+            ok.Location = new Point(430, 340);
+            ok.Size = new Size(104, 32);
+            ok.Text = "开始";
+            ok.FlatStyle = FlatStyle.System;
+            ok.Click += delegate { Confirm(); };
+            Controls.Add(ok);
+
+            Button cancel = new Button();
+            cancel.Location = new Point(544, 340);
+            cancel.Size = new Size(96, 32);
+            cancel.Text = "取消";
+            cancel.FlatStyle = FlatStyle.System;
+            cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Controls.Add(cancel);
+
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        private void Confirm()
+        {
+            string mode = _rbKeepCloud.Checked ? Killer.AutostartKeepCloud : Killer.AutostartAll;
+            string msg = "将按 " + Killer.AutostartModeText(mode) + " 关闭自启：\r\n\r\n" +
+                         "1) 结束 WPS 进程（未保存内容会丢失）" + (mode == Killer.AutostartKeepCloud ? "，保留云进程" : "") + "\r\n" +
+                         "2) 删除计划任务" + (mode == Killer.AutostartKeepCloud ? "（云任务保留）" : "") + "\r\n" +
+                         "3) 清扫 Run / RunOnce" + (mode == Killer.AutostartKeepCloud ? "（云项保留）" : "") + "\r\n" +
+                         "4) 把 ksolaunch.exe 换成守卫壳（正常点图标仍可打开 WPS，并会拉起按需守护）\r\n" +
+                         "5) 对载荷施加文件 ACL、对安装根施加目录 ACL\r\n" +
+                         "6) " + (mode == Killer.AutostartKeepCloud
+                            ? "wpscloudsvr 服务保持原样（不 Disabled）"
+                            : "服务 wpscloudsvr 设为 Disabled") + "\r\n\r\n" +
+                         "全过程可用『恢复原装』回滚。确认继续？";
+            if (MessageBox.Show(this, msg, "确认关闭自启", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+                return;
+
+            SelectedMode = mode;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+    // ════════════════════════════════════════════════════════════════
     //  进程清理设置
     // ════════════════════════════════════════════════════════════════
     internal sealed class ProcessGuardForm : Form
     {
         private readonly Action<string> _log;
 
-        private Label _lblTask, _lblProc, _lblBeat, _lblLast, _lblExe, _lblNote;
+        private Label _lblTask, _lblProc, _lblBeat, _lblLast, _lblExe, _lblNote, _lblTrigger;
+        private CheckBox _chkResident;
         private RadioButton _rbOff, _rbAll, _rbKeep;
         private NumericUpDown _numGrace;
         private Button _btnApply, _btnOnce, _btnUninstall, _btnLog, _btnClose;
@@ -47,7 +167,7 @@ namespace WpsAutostartKiller
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            ClientSize = new Size(640, 560);
+            ClientSize = new Size(640, 600);
             Font = new Font("Microsoft YaHei UI", 9f);
             BackColor = Color.FromArgb(246, 247, 249);
 
@@ -55,7 +175,7 @@ namespace WpsAutostartKiller
             GroupBox st = new GroupBox();
             st.Text = "当前状态";
             st.Location = new Point(12, 10);
-            st.Size = new Size(616, 176);
+            st.Size = new Size(616, 200);
             Controls.Add(st);
 
             _lblTask = MakeLabel(14, 26, 580);
@@ -63,16 +183,18 @@ namespace WpsAutostartKiller
             _lblBeat = MakeLabel(14, 78, 580);
             _lblLast = MakeLabel(14, 104, 580);
             _lblExe = MakeLabel(14, 130, 580);
+            _lblTrigger = MakeLabel(14, 156, 580);
             st.Controls.Add(_lblTask);
             st.Controls.Add(_lblProc);
             st.Controls.Add(_lblBeat);
             st.Controls.Add(_lblLast);
             st.Controls.Add(_lblExe);
+            st.Controls.Add(_lblTrigger);
 
             // ── 模式 ──
             GroupBox md = new GroupBox();
             md.Text = "清理模式";
-            md.Location = new Point(12, 194);
+            md.Location = new Point(12, 218);
             md.Size = new Size(616, 164);
             Controls.Add(md);
 
@@ -106,23 +228,39 @@ namespace WpsAutostartKiller
             gn.TextAlign = ContentAlignment.MiddleLeft;
             md.Controls.Add(gn);
 
+            // ── 高级：常驻模式（v2.0.1 默认改按需）──
+            _chkResident = new CheckBox();
+            _chkResident.Location = new Point(14, 216);
+            _chkResident.Size = new Size(300, 24);
+            _chkResident.Text = "常驻模式（旧行为，不推荐）";
+            _chkResident.Checked = false;
+            md.Controls.Add(_chkResident);
+
+            Label rn = new Label();
+            rn.Text = "按需模式：WPS 启动时拉起，清理完成后自动退出；WPS 未运行时常驻进程数 0。";
+            rn.Location = new Point(318, 216);
+            rn.Size = new Size(286, 22);
+            rn.ForeColor = Color.FromArgb(90, 96, 104);
+            rn.TextAlign = ContentAlignment.MiddleLeft;
+            md.Controls.Add(rn);
+
             // ── 说明 ──
             _lblNote = new Label();
-            _lblNote.Location = new Point(16, 366);
+            _lblNote.Location = new Point(16, 392);
             _lblNote.Size = new Size(612, 88);
             _lblNote.ForeColor = Color.FromArgb(70, 76, 84);
             _lblNote.Text = "说明：\r\n" +
                             "· 本功能不改动 WPS 的任何文件与注册表，只负责结束残留进程；\r\n" +
                             "· 「卸载守护」= 恢复原状：删计划任务、结束守护、删 guard.json；\r\n" +
-                            "· 守护由登录计划任务拉起（延迟 15s），关掉本窗口不影响它继续工作。";
+                            "· 按需守护由「点图标启动 WPS」立即拉起，计划任务每 1 分钟兜底唤醒一次。";
             Controls.Add(_lblNote);
 
             // ── 按钮 ──
-            _btnApply = MakeButton(16, 462, 92, "应用", delegate { Apply(); });
-            _btnOnce = MakeButton(116, 462, 110, "立即清理一次", delegate { Once(); });
-            _btnUninstall = MakeButton(234, 462, 104, "卸载守护", delegate { DoUninstall(); });
-            _btnLog = MakeButton(346, 462, 96, "查看日志", delegate { ShowLog(); });
-            _btnClose = MakeButton(524, 462, 96, "关闭", delegate { Close(); });
+            _btnApply = MakeButton(16, 486, 92, "应用", delegate { Apply(); });
+            _btnOnce = MakeButton(116, 486, 110, "立即清理一次", delegate { Once(); });
+            _btnUninstall = MakeButton(234, 486, 104, "卸载守护", delegate { DoUninstall(); });
+            _btnLog = MakeButton(346, 486, 96, "查看日志", delegate { ShowLog(); });
+            _btnClose = MakeButton(524, 486, 96, "关闭", delegate { Close(); });
             Controls.Add(_btnApply);
             Controls.Add(_btnOnce);
             Controls.Add(_btnUninstall);
@@ -184,6 +322,18 @@ namespace WpsAutostartKiller
                           + (string.IsNullOrEmpty(s.LastKilled) || s.LastKilled == "0" ? "" : "   结束 " + s.LastKilled + " 个")
                           + (string.IsNullOrEmpty(s.LastKept) ? "" : "   保留 " + s.LastKept);
             _lblExe.Text = "守护 exe : " + ProcessGuard.GuardExePath + "   " + s.GuardExeText;
+
+            // v2.0.1：触发方式 / 当前阶段
+            bool onDemand = !string.Equals(ProcessGuard.NormalizeTrigger(s.Trigger),
+                ProcessGuard.TriggerResident, StringComparison.OrdinalIgnoreCase);
+            bool monitoring = s.DaemonCount > 0 && s.DaemonAlive
+                && !string.Equals(s.Phase, "exited", StringComparison.OrdinalIgnoreCase);
+            string stateText = onDemand
+                ? (monitoring ? "按需守护 · 正在监控 WPS" : "按需守护 · 待 WPS 启动")
+                : (monitoring || s.DaemonCount > 0 ? "常驻守护 · 运行中" : "常驻守护 · 未运行");
+            _lblTrigger.Text = "触发方式 : " + s.Trigger + "   " + stateText
+                + (string.IsNullOrEmpty(s.Phase) ? "" : "   （阶段 " + s.Phase + "）");
+            _chkResident.Checked = !onDemand;
 
             string mode = ProcessGuard.NormalizeMode(s.Mode);
             if (mode == ProcessGuard.ModeAll) _rbAll.Checked = true;
@@ -278,7 +428,8 @@ namespace WpsAutostartKiller
             string msg = "将安装进程清理守护：\r\n\r\n" +
                          "模式     ：" + ProcessGuard.ModeText(mode) + "\r\n" +
                          "宽限期   ：" + graceText + "\r\n" +
-                         "计划任务 ：" + ProcessGuard.TaskName + "（登录触发，延迟 15s）\r\n\r\n" +
+                         "触发方式 ：" + (_chkResident.Checked ? "常驻（旧行为）" : "按需（WPS 启动时拉起，清理完自动退出）") + "\r\n" +
+                         "计划任务 ：" + ProcessGuard.TaskName + "（登录延迟 15s + 每 1 分钟唤醒）\r\n\r\n" +
                          whenText + "，会结束：\r\n" + killed + "\r\n\r\n" +
                          "会保留：\r\n" + kept + "\r\n\r\n" +
                          "只有 WPS 真的被关闭（含托盘隐藏）才会动手；窗口最小化不算关闭。\r\n" +
@@ -289,7 +440,8 @@ namespace WpsAutostartKiller
 
             SetBusy(true);
             bool dok = false;
-            try { dok = ProcessGuard.Install(mode, grace, delegate(string s) { Log(s); }); }
+            string trigger = _chkResident.Checked ? ProcessGuard.TriggerResident : ProcessGuard.TriggerOnDemand;
+            try { dok = ProcessGuard.Install(mode, grace, trigger, delegate(string s) { Log(s); }); }
             catch (Exception ex) { Log("异常：" + ex.Message); }
             SetBusy(false);
 

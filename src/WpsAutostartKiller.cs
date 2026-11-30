@@ -39,7 +39,7 @@ namespace WpsAutostartKiller
     internal static class Program
     {
         /// <summary>版本号（v2.0 起集中在这里：窗口标题、selftest、guard.json、任务描述都用它）。</summary>
-        public const string Version = "2.0.0";
+        public const string Version = "2.0.1";
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AttachConsole(int dwProcessId);
@@ -106,6 +106,14 @@ namespace WpsAutostartKiller
                 if (a0 == "--manifest-check" || a0 == "/manifest-check")
                 {
                     return ManifestCheckCli(args);
+                }
+                if (a0 == "--kill-autostart" || a0 == "/kill-autostart")
+                {
+                    return KillAutostartCli(args);
+                }
+                if (a0 == "--autostart-status" || a0 == "/autostart-status")
+                {
+                    return AutostartStatusCli();
                 }
             }
 
@@ -204,6 +212,18 @@ namespace WpsAutostartKiller
             return fallback;
         }
 
+        /// <summary>取 --name=value 形式的具名参数（可出现在任意位置）。</summary>
+        private static string CliNamed(string[] args, string name)
+        {
+            if (args == null) return null;
+            foreach (string raw in args)
+            {
+                string a = (raw ?? "").Trim();
+                if (a.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+                    return a.Substring(name.Length + 1).Trim();
+            }
+            return null;
+        }
         private static bool CliFlag(string[] args, string name)
         {
             if (args == null) return false;
@@ -231,6 +251,10 @@ namespace WpsAutostartKiller
             ProcessGuard.Status s = ProcessGuard.Read();
             string mode = ProcessGuard.NormalizeMode(s.Mode);
             sb.AppendLine("模式       : " + mode + "（" + ProcessGuard.ModeText(mode) + "）");
+            sb.AppendLine("触发方式   : " + s.Trigger + "（" + ProcessGuard.TriggerText(s.Trigger) + "）");
+            sb.AppendLine("当前阶段   : " + (string.IsNullOrEmpty(s.Phase) ? "（无活跃实例）" : s.Phase));
+            sb.AppendLine("上次退出   : " + (string.IsNullOrEmpty(s.LastExitAt) ? "（无记录）" : s.LastExitAt)
+                + (string.IsNullOrEmpty(s.LastExitReason) ? "" : "   " + s.LastExitReason));
             sb.AppendLine("已安装     : " + (ProcessGuard.IsInstalled() ? "是" : "否"));
             sb.AppendLine("计划任务   : " + ProcessGuard.TaskName + "   " + (s.TaskExists ? "存在" : "不存在"));
             sb.AppendLine("守护进程   : " + s.DaemonCount + " 个");
@@ -265,13 +289,16 @@ namespace WpsAutostartKiller
 
             string mode = CliPositional(args, new string[] { "--mode" }, 1);
             int grace = CliIntArg(args, "--grace", 1);
-            sb.AppendLine("请求参数 : mode=" + (mode == null ? "（未给）" : mode) + "  grace=" + grace + "s");
+            string trigger = CliNamed(args, "--trigger");
+            if (string.IsNullOrEmpty(trigger)) trigger = ProcessGuard.TriggerOnDemand;
+            trigger = ProcessGuard.NormalizeTrigger(trigger);
+            sb.AppendLine("请求参数 : mode=" + (mode == null ? "（未给）" : mode) + "  grace=" + grace + "s  trigger=" + trigger);
             sb.AppendLine();
 
             bool ok = false;
             try
             {
-                ok = ProcessGuard.Install(mode, grace, delegate(string s) { sb.AppendLine(s); });
+                ok = ProcessGuard.Install(mode, grace, trigger, delegate(string s) { sb.AppendLine(s); });
             }
             catch (Exception ex)
             {
@@ -509,6 +536,132 @@ namespace WpsAutostartKiller
             return EmitCli("manifest-check", sb, pass ? 0 : 1, null);
         }
 
+        // ════════════════════════════════════════════════════════════
+        //  --kill-autostart <all|keep-cloud>   （= GUI「关闭自启」）
+        // ════════════════════════════════════════════════════════════
+        private static bool IsElevated()
+        {
+            try
+            {
+                System.Security.Principal.WindowsIdentity id = System.Security.Principal.WindowsIdentity.GetCurrent();
+                System.Security.Principal.WindowsPrincipal p = new System.Security.Principal.WindowsPrincipal(id);
+                return p.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        private static int KillAutostartCli(string[] args)
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --kill-autostart ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("版本   : " + Version);
+            sb.AppendLine();
+
+            string requested = CliPositional(args, new string[] { "--mode" }, 1);
+            string am = Killer.NormalizeAutostartMode(requested);
+            sb.AppendLine("请求参数 : mode=" + (requested == null ? "（未给，默认 all）" : requested)
+                + "  → " + Killer.AutostartModeText(am));
+            sb.AppendLine();
+
+            WpsLayout l = null;
+            try { l = WpsProbe.Find(); }
+            catch (Exception ex) { sb.AppendLine("探测异常：" + ex.Message); }
+            if (l == null)
+            {
+                sb.AppendLine("✘ 未找到 WPS 安装，未做任何改动。");
+                return EmitCli("kill-autostart", sb, 1, null);
+            }
+
+            bool ok = true;
+            try
+            {
+                Killer.Run(l, IsElevated(), am, delegate(string s) { sb.AppendLine(s); });
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("WARN: 关闭自启过程抛出异常：" + ex.Message);
+                ok = false;
+            }
+
+            sb.AppendLine();
+            sb.AppendLine(ok ? "结论：关闭自启流程已执行（退出码 0），详见上方日志" : "结论：执行中断（退出码 1）");
+            return EmitCli("kill-autostart", sb, ok ? 0 : 1, null);
+        }
+
+        // ════════════════════════════════════════════════════════════
+        //  --autostart-status（只读）
+        // ════════════════════════════════════════════════════════════
+        private static int AutostartStatusCli()
+        {
+            AttachCliConsole();
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== WpsAutostartKiller --autostart-status ===");
+            sb.AppendLine("时间   : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("版本   : " + Version);
+            sb.AppendLine();
+
+            WpsLayout l = null;
+            try { l = WpsProbe.Find(); } catch { }
+            if (l == null)
+            {
+                sb.AppendLine("探测结果 : 未找到 WPS 安装");
+                return EmitCli("autostart-status", sb, 1, null);
+            }
+
+            sb.AppendLine("版本目录 : " + l.VersionDir);
+            sb.AppendLine("安装根   : " + l.RootDir);
+            sb.AppendLine("安装类型 : " + (l.MachineWide ? "全局安装" : "用户级安装"));
+            sb.AppendLine("管理员   : " + (IsElevated() ? "是" : "否"));
+            sb.AppendLine();
+
+            List<WpsTask> tasks = Tasks.Find();
+            int cloudTasks = 0;
+            foreach (WpsTask t in tasks)
+                if (Killer.IsCloudRelated(t.Name + " " + t.Exec)) cloudTasks++;
+            sb.AppendLine("WPS 计划任务 : " + tasks.Count + " 条（云标记 " + cloudTasks + " 条）");
+            foreach (WpsTask t in tasks)
+                sb.AppendLine("   - " + t.Name + (Killer.IsCloudRelated(t.Name + " " + t.Exec) ? "   [云]" : ""));
+
+            sb.AppendLine("wpscloudsvr  : " + (Svc.Exists ? (Svc.State + " / " + Svc.StartMode) : "未安装"));
+            sb.AppendLine("主入口       : " + (WpsProbe.IsShimInstalled(l) ? "守卫壳（已封锁）" : "原版程序（未封锁）"));
+
+            List<RunValue> rv = RunScanner.Scan();
+            int wpsRun = 0, cloudRun = 0;
+            foreach (RunValue r in rv)
+            {
+                if (!r.Matched) continue;
+                wpsRun++;
+                if (Killer.IsCloudRelated(r.Name + " " + r.Value)) cloudRun++;
+            }
+            sb.AppendLine("Run/RunOnce   : WPS 相关 " + wpsRun + " 项（云标记 " + cloudRun + " 项）");
+
+            string cloudUpd = Path.Combine(Paths.LocalAppData, @"Kingsoft\WPS Cloud Files\update");
+            bool cloudLocked = Directory.Exists(cloudUpd) && Acl.HasDeny(cloudUpd);
+            sb.AppendLine("云更新目录   : " + (Directory.Exists(cloudUpd) ? (cloudLocked ? "存在（已锁）" : "存在（未锁）") : "不存在"));
+
+            int upLevel;
+            string upSvr;
+            sb.AppendLine("升级通道     : " + UpgradeChannel.State(out upLevel, out upSvr));
+
+            string lastMode = "";
+            try
+            {
+                List<Restorer.BackupInfo> list = Restorer.ListBackups();
+                foreach (Restorer.BackupInfo b in list)
+                {
+                    if (b.Kind != "full") continue;
+                    Manifest mm = Manifest.Load(Path.Combine(b.Dir, "manifest.json"));
+                    if (mm != null) { lastMode = mm.AutostartMode; }
+                    break;
+                }
+            }
+            catch { }
+            sb.AppendLine("上次自启模式 : " + (string.IsNullOrEmpty(lastMode) ? "（未记录）" : Killer.AutostartModeText(lastMode)));
+
+            return EmitCli("autostart-status", sb, 0, null);
+        }
         private static int RestoreBackupCli(string[] args)
         {
             AttachCliConsole();
@@ -1368,7 +1521,7 @@ namespace WpsAutostartKiller
     internal static class Guard
     {
         // assets\WpsLaunchGuard.cs 缺失时的兜底（base64 内嵌，内容与 assets 版本一致）
-        private const string GuardSourceB64 = "dXNpbmcgU3lzdGVtOwp1c2luZyBTeXN0ZW0uRGlhZ25vc3RpY3M7CnVzaW5nIFN5c3RlbS5JTzsKdXNpbmcgU3lzdGVtLlRleHQ7CnVzaW5nIFN5c3RlbS5UZXh0LlJlZ3VsYXJFeHByZXNzaW9uczsKCmludGVybmFsIHN0YXRpYyBjbGFzcyBXcHNMYXVuY2hHdWFyZAp7CiAgICAvLyDliKTlrprmlrnlvI/vvJrmjInnqbrnmb3liIfliIblj4LmlbDvvIzpgJAgdG9rZW4g57K+56Gu5q+U5a+577yI5Y675o6J5YmN5a+8IC0g5oiWIC8g5ZCO5q+U6L6D77yJ44CCCiAgICAvLyDnu53kuI3nlKgi5a2Q5Liy5YyF5ZCrIuKAlOKAlCDlt7Lnu4/ouKnov4fkuInmrKHvvJoKICAgIC8vICAgL3Byb21ldGhldXMgICAgICAgICAgICDmraPluLjlkK/liqjmoIflv5fvvIzmm77ooqvor6/mi6YKICAgIC8vICAgZnJvbT10YXNrYmFyICAgICAgICAgICDku7vliqHmoI/lm77moIfvvIzmm77ooqsgZnJvbT10YXNrIOeahOWtkOS4suWMuemFjeivr+aLpgogICAgLy8g57K+56GuIHRva2VuIOavlOWvueWPr+S7peW9u+W6lemBv+WFjei/meexu+ivr+S8pOOAggogICAgcHJpdmF0ZSBzdGF0aWMgcmVhZG9ubHkgc3RyaW5nW10gQmxvY2tlZENvcmVzID0KICAgIHsKICAgICAgICAid3BzdXBkYXRlIiwKICAgICAgICAiY3JlYXRldGFzayIsCiAgICAgICAgInJlcGFpcnRhc2siLAogICAgICAgICJmcm9tPXRhc2siLAogICAgICAgICJzb3VyY2U9dGFzayIKICAgIH07CgogICAgcHJpdmF0ZSBzdGF0aWMgYm9vbCBJc0Jsb2NrZWQoc3RyaW5nIGFyZ3NKb2luZWQpCiAgICB7CiAgICAgICAgaWYgKHN0cmluZy5Jc051bGxPckVtcHR5KGFyZ3NKb2luZWQpKSByZXR1cm4gZmFsc2U7CgogICAgICAgIGZvcmVhY2ggKHZhciByYXcgaW4gYXJnc0pvaW5lZC5TcGxpdChuZXdbXSB7ICcgJywgJ1x0JywgJ1xyJywgJ1xuJyB9LCBTdHJpbmdTcGxpdE9wdGlvbnMuUmVtb3ZlRW1wdHlFbnRyaWVzKSkKICAgICAgICB7CiAgICAgICAgICAgIHN0cmluZyBjb3JlID0gcmF3LlRyaW1TdGFydCgnLScsICcvJykuVG9Mb3dlckludmFyaWFudCgpOwoKICAgICAgICAgICAgZm9yZWFjaCAodmFyIGIgaW4gQmxvY2tlZENvcmVzKQogICAgICAgICAgICAgICAgaWYgKGNvcmUgPT0gYikgcmV0dXJuIHRydWU7CgogICAgICAgICAgICAvLyAvZnJvbT1hdXRvc3RhcnRfYWZ0ZXJfaW5zdGFsbCDov5nnsbvvvJrlronoo4Xlmajoo4XlroznmoToh6rmiJHmi4notbcKICAgICAgICAgICAgaWYgKGNvcmUuQ29udGFpbnMoImF1dG9zdGFydCIpKSByZXR1cm4gdHJ1ZTsKICAgICAgICB9CiAgICAgICAgcmV0dXJuIGZhbHNlOwogICAgfQoKICAgIHByaXZhdGUgc3RhdGljIHN0cmluZyBMb2dQYXRoCiAgICB7CiAgICAgICAgZ2V0CiAgICAgICAgewogICAgICAgICAgICByZXR1cm4gUGF0aC5Db21iaW5lKAogICAgICAgICAgICAgICAgRW52aXJvbm1lbnQuR2V0Rm9sZGVyUGF0aChFbnZpcm9ubWVudC5TcGVjaWFsRm9sZGVyLkxvY2FsQXBwbGljYXRpb25EYXRhKSwKICAgICAgICAgICAgICAgIEAiS2luZ3NvZnRcd3BzLWd1YXJkLmxvZyIpOwogICAgICAgIH0KICAgIH0KCiAgICBwcml2YXRlIHN0YXRpYyB2b2lkIExvZyhzdHJpbmcgbXNnKQogICAgewogICAgICAgIHRyeQogICAgICAgIHsKICAgICAgICAgICAgc3RyaW5nIHAgPSBMb2dQYXRoOwogICAgICAgICAgICB2YXIgZmkgPSBuZXcgRmlsZUluZm8ocCk7CiAgICAgICAgICAgIGlmIChmaS5FeGlzdHMgJiYgZmkuTGVuZ3RoID4gMjYyMTQ0KSBmaS5EZWxldGUoKTsKICAgICAgICAgICAgRmlsZS5BcHBlbmRBbGxUZXh0KHAsCiAgICAgICAgICAgICAgICBEYXRlVGltZS5Ob3cuVG9TdHJpbmcoInl5eXktTU0tZGQgSEg6bW06c3MiKSArICIgfCAiICsgbXNnICsgRW52aXJvbm1lbnQuTmV3TGluZSwKICAgICAgICAgICAgICAgIEVuY29kaW5nLlVURjgpOwogICAgICAgIH0KICAgICAgICBjYXRjaCB7IH0KICAgIH0KCiAgICBwcml2YXRlIHN0YXRpYyBpbnQgTWFpbihzdHJpbmdbXSBhcmdzKQogICAgewogICAgICAgIHZhciBzYiA9IG5ldyBTdHJpbmdCdWlsZGVyKCk7CiAgICAgICAgZm9yZWFjaCAodmFyIGEgaW4gYXJncykgc2IuQXBwZW5kKGEpLkFwcGVuZCgnICcpOwogICAgICAgIHN0cmluZyBqb2luZWQgPSBzYi5Ub1N0cmluZygpLlRyaW0oKTsKCiAgICAgICAgaWYgKElzQmxvY2tlZChqb2luZWQpKQogICAgICAgIHsKICAgICAgICAgICAgTG9nKCJCTE9DS0VEICBhcmdzPVsiICsgam9pbmVkICsgIl0iKTsKICAgICAgICAgICAgcmV0dXJuIDA7ICAgLy8g6Z2Z6buY5Lii5byD5pu05pawL+iHquWQr+ivt+axggogICAgICAgIH0KCiAgICAgICAgc3RyaW5nIGRpciA9IG51bGw7CiAgICAgICAgdHJ5IHsgZGlyID0gUGF0aC5HZXREaXJlY3RvcnlOYW1lKHR5cGVvZihXcHNMYXVuY2hHdWFyZCkuQXNzZW1ibHkuTG9jYXRpb24pOyB9CiAgICAgICAgY2F0Y2ggeyB9CgogICAgICAgIHN0cmluZyB0YXJnZXQgPSBSZXNvbHZlUG9ydGFsKGRpcik7CiAgICAgICAgaWYgKHRhcmdldCA9PSBudWxsKQogICAgICAgIHsKICAgICAgICAgICAgTG9nKCJOTy1UQVJHRVQgYXJncz1bIiArIGpvaW5lZCArICJdIGRpcj1bIiArIGRpciArICJdIik7CiAgICAgICAgICAgIHJldHVybiAwOwogICAgICAgIH0KCiAgICAgICAgdHJ5CiAgICAgICAgewogICAgICAgICAgICB2YXIgcHNpID0gbmV3IFByb2Nlc3NTdGFydEluZm8odGFyZ2V0KQogICAgICAgICAgICB7CiAgICAgICAgICAgICAgICBVc2VTaGVsbEV4ZWN1dGUgPSBmYWxzZSwKICAgICAgICAgICAgICAgIFdvcmtpbmdEaXJlY3RvcnkgPSBQYXRoLkdldERpcmVjdG9yeU5hbWUodGFyZ2V0KSwKICAgICAgICAgICAgICAgIEFyZ3VtZW50cyA9IGpvaW5lZAogICAgICAgICAgICB9OwogICAgICAgICAgICBQcm9jZXNzLlN0YXJ0KHBzaSk7CiAgICAgICAgICAgIExvZygiTEFVTkNIICAgYXJncz1bIiArIGpvaW5lZCArICJdIC0+ICIgKyB0YXJnZXQpOwogICAgICAgIH0KICAgICAgICBjYXRjaCAoRXhjZXB0aW9uIGV4KQogICAgICAgIHsKICAgICAgICAgICAgTG9nKCJGQUlMICAgICBhcmdzPVsiICsgam9pbmVkICsgIl0gdGFyZ2V0PVsiICsgdGFyZ2V0ICsgIl0gZXJyPSIgKyBleC5NZXNzYWdlKTsKICAgICAgICB9CiAgICAgICAgcmV0dXJuIDA7CiAgICB9CgogICAgcHJpdmF0ZSBzdGF0aWMgc3RyaW5nIFJlc29sdmVQb3J0YWwoc3RyaW5nIHJvb3QpCiAgICB7CiAgICAgICAgaWYgKHN0cmluZy5Jc051bGxPckVtcHR5KHJvb3QpKSByZXR1cm4gbnVsbDsKICAgICAgICB0cnkKICAgICAgICB7CiAgICAgICAgICAgIHN0cmluZyBiZXN0ID0gbnVsbDsKICAgICAgICAgICAgVmVyc2lvbiBiZXN0VmVyID0gbnVsbDsKICAgICAgICAgICAgZm9yZWFjaCAodmFyIGQgaW4gRGlyZWN0b3J5LkdldERpcmVjdG9yaWVzKHJvb3QpKQogICAgICAgICAgICB7CiAgICAgICAgICAgICAgICB2YXIgbmFtZSA9IFBhdGguR2V0RmlsZU5hbWUoZCk7CiAgICAgICAgICAgICAgICBpZiAoIVJlZ2V4LklzTWF0Y2gobmFtZSwgQCJeXGQrKFwuXGQrKSskIikpIGNvbnRpbnVlOwogICAgICAgICAgICAgICAgVmVyc2lvbiB2OwogICAgICAgICAgICAgICAgaWYgKCFWZXJzaW9uLlRyeVBhcnNlKG5hbWUsIG91dCB2KSkgY29udGludWU7CgogICAgICAgICAgICAgICAgc3RyaW5nW10gY2FuZHMgPQogICAgICAgICAgICAgICAgewogICAgICAgICAgICAgICAgICAgIFBhdGguQ29tYmluZShkLCAib2ZmaWNlNiIsICJ3cHNvZmZpY2UuZXhlIiksCiAgICAgICAgICAgICAgICAgICAgUGF0aC5Db21iaW5lKGQsICJvZmZpY2U2IiwgIndwcy5leGUiKQogICAgICAgICAgICAgICAgfTsKICAgICAgICAgICAgICAgIGZvcmVhY2ggKHZhciBjIGluIGNhbmRzKQogICAgICAgICAgICAgICAgewogICAgICAgICAgICAgICAgICAgIGlmICghRmlsZS5FeGlzdHMoYykpIGNvbnRpbnVlOwogICAgICAgICAgICAgICAgICAgIGlmIChiZXN0VmVyID09IG51bGwgfHwgdiA+IGJlc3RWZXIpIHsgYmVzdFZlciA9IHY7IGJlc3QgPSBjOyB9CiAgICAgICAgICAgICAgICAgICAgYnJlYWs7CiAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgIH0KICAgICAgICAgICAgaWYgKGJlc3QgIT0gbnVsbCkgcmV0dXJuIGJlc3Q7CgogICAgICAgICAgICAvLyDmnIDlkI7kuIDmrKHlm57pgIDvvJrljp/niYjlkK/liqjlmagKICAgICAgICAgICAgdmFyIHJlYWwgPSBQYXRoLkNvbWJpbmUocm9vdCwgImtzb2xhdW5jaC5yZWFsLmV4ZSIpOwogICAgICAgICAgICBpZiAoRmlsZS5FeGlzdHMocmVhbCkpIHJldHVybiByZWFsOwogICAgICAgIH0KICAgICAgICBjYXRjaCB7IH0KICAgICAgICByZXR1cm4gbnVsbDsKICAgIH0KfQ0K";
+        private const string GuardSourceB64 = "dXNpbmcgU3lzdGVtOwp1c2luZyBTeXN0ZW0uRGlhZ25vc3RpY3M7CnVzaW5nIFN5c3RlbS5JTzsKdXNpbmcgU3lzdGVtLlRleHQ7CnVzaW5nIFN5c3RlbS5UZXh0LlJlZ3VsYXJFeHByZXNzaW9uczsKCmludGVybmFsIHN0YXRpYyBjbGFzcyBXcHNMYXVuY2hHdWFyZAp7CiAgICAvLyDliKTlrprmlrnlvI/vvJrmjInnqbrnmb3liIfliIblj4LmlbDvvIzpgJAgdG9rZW4g57K+56Gu5q+U5a+577yI5Y675o6J5YmN5a+8IC0g5oiWIC8g5ZCO5q+U6L6D77yJ44CCCiAgICAvLyDnu53kuI3nlKgi5a2Q5Liy5YyF5ZCrIuKAlOKAlCDlt7Lnu4/ouKnov4fkuInmrKHvvJoKICAgIC8vICAgL3Byb21ldGhldXMgICAgICAgICAgICDmraPluLjlkK/liqjmoIflv5fvvIzmm77ooqvor6/mi6YKICAgIC8vICAgZnJvbT10YXNrYmFyICAgICAgICAgICDku7vliqHmoI/lm77moIfvvIzmm77ooqsgZnJvbT10YXNrIOeahOWtkOS4suWMuemFjeivr+aLpgogICAgLy8g57K+56GuIHRva2VuIOavlOWvueWPr+S7peW9u+W6lemBv+WFjei/meexu+ivr+S8pOOAggogICAgcHJpdmF0ZSBzdGF0aWMgcmVhZG9ubHkgc3RyaW5nW10gQmxvY2tlZENvcmVzID0KICAgIHsKICAgICAgICAid3BzdXBkYXRlIiwKICAgICAgICAiY3JlYXRldGFzayIsCiAgICAgICAgInJlcGFpcnRhc2siLAogICAgICAgICJmcm9tPXRhc2siLAogICAgICAgICJzb3VyY2U9dGFzayIKICAgIH07CgogICAgcHJpdmF0ZSBzdGF0aWMgYm9vbCBJc0Jsb2NrZWQoc3RyaW5nIGFyZ3NKb2luZWQpCiAgICB7CiAgICAgICAgaWYgKHN0cmluZy5Jc051bGxPckVtcHR5KGFyZ3NKb2luZWQpKSByZXR1cm4gZmFsc2U7CgogICAgICAgIGZvcmVhY2ggKHZhciByYXcgaW4gYXJnc0pvaW5lZC5TcGxpdChuZXdbXSB7ICcgJywgJ1x0JywgJ1xyJywgJ1xuJyB9LCBTdHJpbmdTcGxpdE9wdGlvbnMuUmVtb3ZlRW1wdHlFbnRyaWVzKSkKICAgICAgICB7CiAgICAgICAgICAgIHN0cmluZyBjb3JlID0gcmF3LlRyaW1TdGFydCgnLScsICcvJykuVG9Mb3dlckludmFyaWFudCgpOwoKICAgICAgICAgICAgZm9yZWFjaCAodmFyIGIgaW4gQmxvY2tlZENvcmVzKQogICAgICAgICAgICAgICAgaWYgKGNvcmUgPT0gYikgcmV0dXJuIHRydWU7CgogICAgICAgICAgICAvLyAvZnJvbT1hdXRvc3RhcnRfYWZ0ZXJfaW5zdGFsbCDov5nnsbvvvJrlronoo4Xlmajoo4XlroznmoToh6rmiJHmi4notbcKICAgICAgICAgICAgaWYgKGNvcmUuQ29udGFpbnMoImF1dG9zdGFydCIpKSByZXR1cm4gdHJ1ZTsKICAgICAgICB9CiAgICAgICAgcmV0dXJuIGZhbHNlOwogICAgfQoKICAgIC8vIOKUgOKUgCDmjInpnIDlrojmiqTlkK/liqjpkqnlrZDvvIh2Mi4wLjHvvInilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIDilIAKICAgIC8vIOeCueWbvuagh+WQr+WKqCBXUFMg5piv5pyA5Y+v6Z2g55qE44CMV1BTIOimgeW8gOS6huOAjeS/oeWPt++8mui/memHjOW8guatpeaLiei1tyBXcHNQcm9jZXNzR3VhcmQuZXhlIC0tYXV0b++8jAogICAgLy8g6K6p5a6D56uL5Yi75byA5aeL55uR5o6n77yM5LiN5b+F562J6K6h5YiS5Lu75Yqh6YKjIDEg5YiG6ZKf6L2u6K+i44CCCiAgICAvLwogICAgLy8g4piFIOW/hemhu+W4piAtLXVpLXdhaXQ9MjDvvJrmnKzmnLrlrp7mtYsgV1BTIOS7jui/m+eoi+i1t+adpeWIsOWHuueql+WPo+imgee6piAzLjgg56eS77yM6L+Z5q615pe26Ze0CiAgICAvLyAgIOOAjOaciei/m+eoi+OAgeaXoOWPr+ingeeql+WPo+OAjeaYr+ato+W4uOWQr+WKqOaAgeOAguS4jeW4piB1aS13YWl0IOeahOivnSAtLWF1dG8g5Lya5oqK5a6D5b2T5q6L55WZ5riF5o6J77yMCiAgICAvLyAgIOeUqOaIt+eci+WIsOeahOWwseaYr+OAjOeCueWbvuaghyBXUFMg6Zeq6YCA44CN77yIQjIg5LqL5pWF77yJ44CC6L+ZIDIwIOenkuWwseaYr+WQr+WKqOWuvemZkOOAggogICAgLy8KICAgIC8vIOS4ieadoeehrOimgeaxgu+8muS4jeetieW+heOAgeS4jee7p+aJv+agh+WHhuWPpeafhO+8iFVzZVNoZWxsRXhlY3V0ZT10cnVl77yJ44CB5Lu75L2V5byC5bi46YO95ZCe5o6JIOKAlOKAlAogICAgLy8g5a6I5Y2r5aOz55qE56ys5LiA6IGM6LSj5rC46L+c5piv44CM5oqKIFdQUyDmraPluLjmiZPlvIDjgI3vvIznu53kuI3og73lm6DkuLrlrojmiqTotbfkuI3mnaXogIzlvbHlk43lkK/liqjjgIIKICAgIHByaXZhdGUgc3RhdGljIHZvaWQgVHJ5U3RhcnRHdWFyZCgpCiAgICB7CiAgICAgICAgdHJ5CiAgICAgICAgewogICAgICAgICAgICBzdHJpbmcgcm9vdCA9IFBhdGguQ29tYmluZSgKICAgICAgICAgICAgICAgIEVudmlyb25tZW50LkdldEZvbGRlclBhdGgoRW52aXJvbm1lbnQuU3BlY2lhbEZvbGRlci5Mb2NhbEFwcGxpY2F0aW9uRGF0YSksCiAgICAgICAgICAgICAgICBAIktpbmdzb2Z0XFdwc0F1dG9zdGFydEtpbGxlciIpOwogICAgICAgICAgICBzdHJpbmcgY2ZnID0gUGF0aC5Db21iaW5lKHJvb3QsICJndWFyZC5qc29uIik7CiAgICAgICAgICAgIHN0cmluZyBleGUgPSBQYXRoLkNvbWJpbmUocm9vdCwgQCJiaW5cV3BzUHJvY2Vzc0d1YXJkLmV4ZSIpOwogICAgICAgICAgICBpZiAoIUZpbGUuRXhpc3RzKGNmZykgfHwgIUZpbGUuRXhpc3RzKGV4ZSkpIHJldHVybjsKCiAgICAgICAgICAgIHZhciBwc2kgPSBuZXcgUHJvY2Vzc1N0YXJ0SW5mbyhleGUsICItLWF1dG8gLS11aS13YWl0PTIwIikKICAgICAgICAgICAgewogICAgICAgICAgICAgICAgVXNlU2hlbGxFeGVjdXRlID0gdHJ1ZSwKICAgICAgICAgICAgICAgIFdpbmRvd1N0eWxlID0gUHJvY2Vzc1dpbmRvd1N0eWxlLkhpZGRlbgogICAgICAgICAgICB9OwogICAgICAgICAgICB2YXIgcCA9IFByb2Nlc3MuU3RhcnQocHNpKTsKICAgICAgICAgICAgaWYgKHAgIT0gbnVsbCkKICAgICAgICAgICAgewogICAgICAgICAgICAgICAgTG9nKCJHVUFSRC1TVEFSVCBwaWQ9IiArIHAuSWQgKyAiIGFyZ3M9Wy0tYXV0byAtLXVpLXdhaXQ9MjBdIik7CiAgICAgICAgICAgICAgICBwLkRpc3Bvc2UoKTsKICAgICAgICAgICAgfQogICAgICAgICAgICBlbHNlIExvZygiR1VBUkQtU1RBUlQgcGlkPT8iKTsKICAgICAgICB9CiAgICAgICAgY2F0Y2ggKEV4Y2VwdGlvbiBleCkKICAgICAgICB7CiAgICAgICAgICAgIExvZygiR1VBUkQtU1RBUlQtRkFJTCAiICsgZXguTWVzc2FnZSk7CiAgICAgICAgfQogICAgfQoKICAgIHByaXZhdGUgc3RhdGljIHN0cmluZyBMb2dQYXRoCiAgICB7CiAgICAgICAgZ2V0CiAgICAgICAgewogICAgICAgICAgICByZXR1cm4gUGF0aC5Db21iaW5lKAogICAgICAgICAgICAgICAgRW52aXJvbm1lbnQuR2V0Rm9sZGVyUGF0aChFbnZpcm9ubWVudC5TcGVjaWFsRm9sZGVyLkxvY2FsQXBwbGljYXRpb25EYXRhKSwKICAgICAgICAgICAgICAgIEAiS2luZ3NvZnRcd3BzLWd1YXJkLmxvZyIpOwogICAgICAgIH0KICAgIH0KCiAgICBwcml2YXRlIHN0YXRpYyB2b2lkIExvZyhzdHJpbmcgbXNnKQogICAgewogICAgICAgIHRyeQogICAgICAgIHsKICAgICAgICAgICAgc3RyaW5nIHAgPSBMb2dQYXRoOwogICAgICAgICAgICB2YXIgZmkgPSBuZXcgRmlsZUluZm8ocCk7CiAgICAgICAgICAgIGlmIChmaS5FeGlzdHMgJiYgZmkuTGVuZ3RoID4gMjYyMTQ0KSBmaS5EZWxldGUoKTsKICAgICAgICAgICAgRmlsZS5BcHBlbmRBbGxUZXh0KHAsCiAgICAgICAgICAgICAgICBEYXRlVGltZS5Ob3cuVG9TdHJpbmcoInl5eXktTU0tZGQgSEg6bW06c3MiKSArICIgfCAiICsgbXNnICsgRW52aXJvbm1lbnQuTmV3TGluZSwKICAgICAgICAgICAgICAgIEVuY29kaW5nLlVURjgpOwogICAgICAgIH0KICAgICAgICBjYXRjaCB7IH0KICAgIH0KCiAgICBwcml2YXRlIHN0YXRpYyBpbnQgTWFpbihzdHJpbmdbXSBhcmdzKQogICAgewogICAgICAgIHZhciBzYiA9IG5ldyBTdHJpbmdCdWlsZGVyKCk7CiAgICAgICAgZm9yZWFjaCAodmFyIGEgaW4gYXJncykgc2IuQXBwZW5kKGEpLkFwcGVuZCgnICcpOwogICAgICAgIHN0cmluZyBqb2luZWQgPSBzYi5Ub1N0cmluZygpLlRyaW0oKTsKCiAgICAgICAgaWYgKElzQmxvY2tlZChqb2luZWQpKQogICAgICAgIHsKICAgICAgICAgICAgTG9nKCJCTE9DS0VEICBhcmdzPVsiICsgam9pbmVkICsgIl0iKTsKICAgICAgICAgICAgcmV0dXJuIDA7ICAgLy8g6Z2Z6buY5Lii5byD5pu05pawL+iHquWQr+ivt+axggogICAgICAgIH0KCiAgICAgICAgLy8gdjIuMC4x77ya5q2j5bi45ZCv5Yqo5YiG5pSv5omN5ouJ6LW35oyJ6ZyA5a6I5oqkIOKAlOKAlCDngrnlm77moIfmmK/jgIxXUFMg5bCx6KaB6LW35p2l44CN5pyA5Y+v6Z2g55qE5L+h5Y+344CCCiAgICAgICAgVHJ5U3RhcnRHdWFyZCgpOwoKICAgICAgICBzdHJpbmcgZGlyID0gbnVsbDsKICAgICAgICB0cnkgeyBkaXIgPSBQYXRoLkdldERpcmVjdG9yeU5hbWUodHlwZW9mKFdwc0xhdW5jaEd1YXJkKS5Bc3NlbWJseS5Mb2NhdGlvbik7IH0KICAgICAgICBjYXRjaCB7IH0KCiAgICAgICAgc3RyaW5nIHRhcmdldCA9IFJlc29sdmVQb3J0YWwoZGlyKTsKICAgICAgICBpZiAodGFyZ2V0ID09IG51bGwpCiAgICAgICAgewogICAgICAgICAgICBMb2coIk5PLVRBUkdFVCBhcmdzPVsiICsgam9pbmVkICsgIl0gZGlyPVsiICsgZGlyICsgIl0iKTsKICAgICAgICAgICAgcmV0dXJuIDA7CiAgICAgICAgfQoKICAgICAgICB0cnkKICAgICAgICB7CiAgICAgICAgICAgIHZhciBwc2kgPSBuZXcgUHJvY2Vzc1N0YXJ0SW5mbyh0YXJnZXQpCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAgIFVzZVNoZWxsRXhlY3V0ZSA9IGZhbHNlLAogICAgICAgICAgICAgICAgV29ya2luZ0RpcmVjdG9yeSA9IFBhdGguR2V0RGlyZWN0b3J5TmFtZSh0YXJnZXQpLAogICAgICAgICAgICAgICAgQXJndW1lbnRzID0gam9pbmVkCiAgICAgICAgICAgIH07CiAgICAgICAgICAgIFByb2Nlc3MuU3RhcnQocHNpKTsKICAgICAgICAgICAgTG9nKCJMQVVOQ0ggICBhcmdzPVsiICsgam9pbmVkICsgIl0gLT4gIiArIHRhcmdldCk7CiAgICAgICAgfQogICAgICAgIGNhdGNoIChFeGNlcHRpb24gZXgpCiAgICAgICAgewogICAgICAgICAgICBMb2coIkZBSUwgICAgIGFyZ3M9WyIgKyBqb2luZWQgKyAiXSB0YXJnZXQ9WyIgKyB0YXJnZXQgKyAiXSBlcnI9IiArIGV4Lk1lc3NhZ2UpOwogICAgICAgIH0KICAgICAgICByZXR1cm4gMDsKICAgIH0KCiAgICBwcml2YXRlIHN0YXRpYyBzdHJpbmcgUmVzb2x2ZVBvcnRhbChzdHJpbmcgcm9vdCkKICAgIHsKICAgICAgICBpZiAoc3RyaW5nLklzTnVsbE9yRW1wdHkocm9vdCkpIHJldHVybiBudWxsOwogICAgICAgIHRyeQogICAgICAgIHsKICAgICAgICAgICAgc3RyaW5nIGJlc3QgPSBudWxsOwogICAgICAgICAgICBWZXJzaW9uIGJlc3RWZXIgPSBudWxsOwogICAgICAgICAgICBmb3JlYWNoICh2YXIgZCBpbiBEaXJlY3RvcnkuR2V0RGlyZWN0b3JpZXMocm9vdCkpCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAgIHZhciBuYW1lID0gUGF0aC5HZXRGaWxlTmFtZShkKTsKICAgICAgICAgICAgICAgIGlmICghUmVnZXguSXNNYXRjaChuYW1lLCBAIl5cZCsoXC5cZCspKyQiKSkgY29udGludWU7CiAgICAgICAgICAgICAgICBWZXJzaW9uIHY7CiAgICAgICAgICAgICAgICBpZiAoIVZlcnNpb24uVHJ5UGFyc2UobmFtZSwgb3V0IHYpKSBjb250aW51ZTsKCiAgICAgICAgICAgICAgICBzdHJpbmdbXSBjYW5kcyA9CiAgICAgICAgICAgICAgICB7CiAgICAgICAgICAgICAgICAgICAgUGF0aC5Db21iaW5lKGQsICJvZmZpY2U2IiwgIndwc29mZmljZS5leGUiKSwKICAgICAgICAgICAgICAgICAgICBQYXRoLkNvbWJpbmUoZCwgIm9mZmljZTYiLCAid3BzLmV4ZSIpCiAgICAgICAgICAgICAgICB9OwogICAgICAgICAgICAgICAgZm9yZWFjaCAodmFyIGMgaW4gY2FuZHMpCiAgICAgICAgICAgICAgICB7CiAgICAgICAgICAgICAgICAgICAgaWYgKCFGaWxlLkV4aXN0cyhjKSkgY29udGludWU7CiAgICAgICAgICAgICAgICAgICAgaWYgKGJlc3RWZXIgPT0gbnVsbCB8fCB2ID4gYmVzdFZlcikgeyBiZXN0VmVyID0gdjsgYmVzdCA9IGM7IH0KICAgICAgICAgICAgICAgICAgICBicmVhazsKICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgfQogICAgICAgICAgICBpZiAoYmVzdCAhPSBudWxsKSByZXR1cm4gYmVzdDsKCiAgICAgICAgICAgIC8vIOacgOWQjuS4gOasoeWbnumAgO+8muWOn+eJiOWQr+WKqOWZqAogICAgICAgICAgICB2YXIgcmVhbCA9IFBhdGguQ29tYmluZShyb290LCAia3NvbGF1bmNoLnJlYWwuZXhlIik7CiAgICAgICAgICAgIGlmIChGaWxlLkV4aXN0cyhyZWFsKSkgcmV0dXJuIHJlYWw7CiAgICAgICAgfQogICAgICAgIGNhdGNoIHsgfQogICAgICAgIHJldHVybiBudWxsOwogICAgfQp9Cg==";
 
         public static string GetSource()
         {
@@ -1646,6 +1799,7 @@ namespace WpsAutostartKiller
         public string LauncherRoot;
         public string LauncherReal;
         public string OriginalHash;
+        public string AutostartMode = "";   // v2.0.1：备份时用的是 all 还是 keep-cloud
         public List<string> Files = new List<string>();
         public List<string> Dirs = new List<string>();
         public List<string> TaskNames = new List<string>();
@@ -1668,6 +1822,7 @@ namespace WpsAutostartKiller
             m.LauncherRoot = Grab(txt, "launcherRoot");
             m.LauncherReal = Grab(txt, "launcherReal");
             m.OriginalHash = Grab(txt, "originalHash");
+            m.AutostartMode = Grab(txt, "autostartMode");
             string svc = Grab(txt, "originalStartMode");
             if (!string.IsNullOrEmpty(svc)) m.ServiceOriginalStartMode = svc;
 
@@ -1893,9 +2048,20 @@ namespace WpsAutostartKiller
 
         public static int KillAll(Action<string> log)
         {
+            return KillAll(log, false);
+        }
+
+        /// <summary>keepCloud=true 时保留 wpscloudsvr / wpscloudlaunch（keep-cloud 自启模式）。</summary>
+        public static int KillAll(Action<string> log, bool keepCloud)
+        {
             int killed = 0;
             foreach (string name in Names)
             {
+                if (keepCloud && (name == "wpscloudsvr" || name == "wpscloudlaunch"))
+                {
+                    if (log != null) log("保留云进程 " + name + "（keep-cloud 模式）");
+                    continue;
+                }
                 Process[] ps;
                 try { ps = Process.GetProcessesByName(name); }
                 catch { continue; }
@@ -2721,18 +2887,61 @@ namespace WpsAutostartKiller
         /// <summary>只做备份（读注册表/文件/任务并写 backup-* 目录），不改动任何系统状态。供验收诊断使用。</summary>
         public static string BackupOnly(WpsLayout layout, bool isAdmin, Action<string> log)
         {
-            return DoBackup(layout, isAdmin, log);
+            return DoBackup(layout, isAdmin, "", log);
+        }
+
+        // ── 自启两模式（v2.0.1）──────────────────────────────────────
+        public const string AutostartAll = "all";
+        public const string AutostartKeepCloud = "keep-cloud";
+
+        /// <summary>云相关标记（契约 §2.1）：命中任一即视为「云同步/云盘」相关项。</summary>
+        public static readonly string[] CloudMarkers = new string[]
+        {
+            "wpscloud", "wpscloudsvr", "wpscloudlaunch", "wps cloud", "cloudfiles",
+            "qing", "kdocs", "金山文档", "云盘", "云同步"
+        };
+
+        public static string NormalizeAutostartMode(string mode)
+        {
+            string m = (mode ?? "").Trim().ToLowerInvariant();
+            if (m == AutostartKeepCloud) return AutostartKeepCloud;
+            return AutostartAll;
+        }
+
+        public static string AutostartModeText(string mode)
+        {
+            return NormalizeAutostartMode(mode) == AutostartKeepCloud
+                ? "keep-cloud（保留云同步与云盘）" : "all（关闭全部）";
+        }
+
+        /// <summary>文本里是否含云标记（任务名+动作路径、Run 值名+内容都用它）。</summary>
+        public static bool IsCloudRelated(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string low = text.ToLowerInvariant();
+            foreach (string mk in CloudMarkers)
+                if (low.IndexOf(mk, StringComparison.Ordinal) >= 0) return true;
+            return false;
         }
 
         public static void Run(WpsLayout layout, bool isAdmin, Action<string> log)
         {
+            Run(layout, isAdmin, AutostartAll, log);
+        }
+
+        public static void Run(WpsLayout layout, bool isAdmin, string autostartMode, Action<string> log)
+        {
             int fail = 0;
-            BackupDir = DoBackup(layout, isAdmin, log);
+            string am = NormalizeAutostartMode(autostartMode);
+            bool keepCloud = am == AutostartKeepCloud;
+
+            log("自启模式：" + AutostartModeText(am));
+            BackupDir = DoBackup(layout, isAdmin, am, log);
 
             log("");
             log("=== 1. 结束 WPS 进程 ===");
-            int killed = ProcessKiller.KillAll(log);
-            log("共结束 " + killed + " 个进程");
+            int killed = ProcessKiller.KillAll(log, keepCloud);
+            log("共结束 " + killed + " 个进程" + (keepCloud ? "（保留 wpscloudsvr / wpscloudlaunch）" : ""));
 
             log("");
             log("=== 2. 禁用并删除 WPS 计划任务 ===");
@@ -2740,6 +2949,11 @@ namespace WpsAutostartKiller
             if (tasks.Count == 0) log("未发现 WPS 计划任务");
             foreach (WpsTask t in tasks)
             {
+                if (keepCloud && IsCloudRelated(t.Name + " " + t.Exec))
+                {
+                    log("保留云任务：" + t.Name + "（keep-cloud 模式不改动云同步/云盘）");
+                    continue;
+                }
                 if (Tasks.Disable(t.Name)) log("已禁用：" + t.Name); else log("禁用失败：" + t.Name + "（继续）");
                 if (Tasks.Delete(t.Name)) log("已删除：" + t.Name);
                 else log("删除失败：" + t.Name + "（DACL 可能只给读权限，需管理员；已保留禁用状态）");
@@ -2747,7 +2961,7 @@ namespace WpsAutostartKiller
 
             log("");
             log("=== 3. 清扫 Run / RunOnce ===");
-            CleanRunKeys(log);
+            CleanRunKeys(log, keepCloud);
 
             log("");
             log("=== 4. 换守卫壳 ===");
@@ -2819,7 +3033,11 @@ namespace WpsAutostartKiller
             List<string> dirs = new List<string>();
             dirs.Add(layout.RootDir);
             string cloudUpd = Path.Combine(Paths.LocalAppData, @"Kingsoft\WPS Cloud Files\update");
-            if (Directory.Exists(cloudUpd)) dirs.Add(cloudUpd);
+            if (Directory.Exists(cloudUpd))
+            {
+                if (keepCloud) log("保留云更新目录（keep-cloud 不锁）：" + cloudUpd);
+                else dirs.Add(cloudUpd);
+            }
             foreach (string d in dirs)
             {
                 if (Acl.Deny(d, Acl.DirDeny)) log("已锁目录：" + d);
@@ -2828,7 +3046,11 @@ namespace WpsAutostartKiller
 
             log("");
             log("=== 7. 服务 wpscloudsvr ===");
-            if (Svc.Exists)
+            if (keepCloud)
+            {
+                log("保留云服务，未改动（keep-cloud）：当前 " + (Svc.Exists ? (Svc.State + " / " + Svc.StartMode) : "未安装"));
+            }
+            else if (Svc.Exists)
             {
                 if (isAdmin)
                 {
@@ -2847,7 +3069,13 @@ namespace WpsAutostartKiller
             log("");
             log("=== 8. 复核 ===");
             int left = Tasks.Find().Count;
-            log("剩余 WPS 计划任务：" + left + (left == 0 ? "" : "  ← 需管理员再删一次"));
+            if (keepCloud)
+            {
+                int cloudTasks = 0;
+                foreach (WpsTask t in Tasks.Find()) if (IsCloudRelated(t.Name + " " + t.Exec)) cloudTasks++;
+                log("剩余 WPS 计划任务：" + left + "（其中云任务 " + cloudTasks + " 个属 keep-cloud 保留）");
+            }
+            else log("剩余 WPS 计划任务：" + left + (left == 0 ? "" : "  ← 需管理员再删一次"));
             int denyNow = 0;
             foreach (string f in execFiles) if (File.Exists(f) && Acl.HasDeny(f)) denyNow++;
             log("载荷 DENY 生效：" + denyNow + " / " + execFiles.FindAll(File.Exists).Count);
@@ -2855,6 +3083,7 @@ namespace WpsAutostartKiller
             FileLocks.Count(layout, out allLocked, out allTotal);
             log("文件锁合计：" + allLocked + " / " + allTotal + "   （含守卫壳与原版备份，与界面口径一致）");
             log("主入口守卫壳：" + (WpsProbe.IsShimInstalled(layout) ? "是" : "否"));
+            log("自启模式：" + AutostartModeText(am));
 
             log("");
             if (fail == 0) log("完成，0 个失败项。");
@@ -2862,7 +3091,7 @@ namespace WpsAutostartKiller
             if (!string.IsNullOrEmpty(BackupDir)) log("备份目录：" + BackupDir);
         }
 
-        private static string DoBackup(WpsLayout layout, bool isAdmin, Action<string> log)
+        private static string DoBackup(WpsLayout layout, bool isAdmin, string autostartMode, Action<string> log)
         {
             log("=== 0. 备份现场 ===");
             string dir = Path.Combine(Paths.ExeDir, "backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
@@ -2948,6 +3177,7 @@ namespace WpsAutostartKiller
             j.Str("createdAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             j.Str("user", Acl.DomainUser);
             j.Bool("isAdmin", isAdmin);
+            j.Str("autostartMode", autostartMode ?? "");
             j.Obj("layout",
                 "versionDir", layout.VersionDir,
                 "rootDir", layout.RootDir,
@@ -3037,6 +3267,7 @@ namespace WpsAutostartKiller
                 "guardExePath", PgVal(pgNow, "guardExePath"),
                 "configPath", PgVal(pgNow, "configPath"),
                 "graceSeconds", PgVal(pgNow, "graceSeconds"),
+                "trigger", PgVal(pgNow, "trigger"),
                 "version", PgVal(pgNow, "version")
             });
             j.ObjArray("processGuard", pgRecords);
@@ -3112,6 +3343,11 @@ namespace WpsAutostartKiller
 
         private static void CleanRunKeys(Action<string> log)
         {
+            CleanRunKeys(log, false);
+        }
+
+        private static void CleanRunKeys(Action<string> log, bool keepCloud)
+        {
             // D4：只删除备份阶段已经记录下来的值，确保「恢复原装」能原样写回。
             if (_runValues == null || _runValues.Count == 0)
             {
@@ -3121,10 +3357,17 @@ namespace WpsAutostartKiller
 
             int removed = 0;
             int matched = 0;
+            int keptCloud = 0;
             foreach (RunValue rv in _runValues)
             {
                 if (!rv.Matched) continue;
                 matched++;
+                if (keepCloud && IsCloudRelated(rv.Name + " " + rv.Value))
+                {
+                    keptCloud++;
+                    log("保留云项：" + rv.Label + "（keep-cloud 模式不改动云同步/云盘）");
+                    continue;
+                }
                 RegistryKey root = rv.Root == "HKLM" ? Registry.LocalMachine : Registry.CurrentUser;
                 try
                 {
@@ -3140,7 +3383,8 @@ namespace WpsAutostartKiller
                 catch (Exception ex) { log("删除失败 " + rv.Label + "：" + ex.Message); }
             }
             if (matched == 0) log("Run / RunOnce 中没有 WPS 项");
-            else log("共删除 " + removed + " 个值（全部已在 manifest.runValues 中留底）");
+            else log("共删除 " + removed + " 个值（全部已在 manifest.runValues 中留底）"
+                + (keptCloud > 0 ? "，保留云项 " + keptCloud + " 个" : ""));
         }
 
         private static string ShortPath(string full, WpsLayout l)
@@ -3362,6 +3606,7 @@ namespace WpsAutostartKiller
                 Skip(log, "该备份没有 manifest.json，只能做保守恢复（按现场探测结果处理）");
                 m = new Manifest();
             }
+            log("备份时的自启模式：" + (string.IsNullOrEmpty(m.AutostartMode) ? "（未记录，旧备份）" : Killer.AutostartModeText(m.AutostartMode)));
 
             log("");
             log("=== 1. 解除 DENY ===");
@@ -3544,7 +3789,8 @@ namespace WpsAutostartKiller
                 {
                     int grace = 1;
                     int.TryParse(PgGet(m.ProcessGuard, "graceSeconds"), out grace);
-                    if (ProcessGuard.Install(gmode, grace, delegate(string s) { log(s); }))
+                    string gtrig = PgGet(m.ProcessGuard, "trigger");
+                    if (ProcessGuard.Install(gmode, grace, gtrig, delegate(string s) { log(s); }))
                         log("已按备份恢复进程清理：" + gmode);
                     else
                         Hard(o, log, "恢复进程清理守护未成功（mode=" + gmode + "）");
@@ -3684,10 +3930,16 @@ namespace WpsAutostartKiller
             s.UpgradeLevel = upLevel;
 
             // v2.0：进程清理这一行。判定口径与 ProcessGuardForm / --guard-status 完全一致。
+            // v2.0.1：按需模式下「没有常驻进程」是正常态，文案要说清是「待 WPS 启动」而不是「未运行」。
             try
             {
                 ProcessGuard.Status gs = ProcessGuard.Read();
                 string gm = ProcessGuard.NormalizeMode(gs.Mode);
+                bool onDemand = !string.Equals(ProcessGuard.NormalizeTrigger(gs.Trigger),
+                    ProcessGuard.TriggerResident, StringComparison.OrdinalIgnoreCase);
+                bool monitoring = gs.DaemonCount > 0 && gs.DaemonAlive
+                    && !string.Equals(gs.Phase, "exited", StringComparison.OrdinalIgnoreCase);
+
                 if (gm == ProcessGuard.ModeOff && gs.DaemonCount == 0 && !gs.TaskExists)
                 {
                     s.ProcessGuardText = "未启用";
@@ -3695,16 +3947,26 @@ namespace WpsAutostartKiller
                 }
                 else
                 {
-                    string name = gm == ProcessGuard.ModeAll ? "全清" : "保留同步云盘";
-                    if (gs.DaemonAlive)
+                    string prefix = gm == ProcessGuard.ModeAll ? "全清" : "保留同步云盘";
+                    if (onDemand)
                     {
-                        s.ProcessGuardText = name + " · 守护运行中";
+                        s.ProcessGuardText = monitoring
+                            ? (prefix + " · 按需守护 · 正在监控 WPS")
+                            : (prefix + " · 按需守护 · 待 WPS 启动");
                         s.ProcessGuardLevel = 0;
                     }
                     else
                     {
-                        s.ProcessGuardText = "已配置 · 守护未运行";
-                        s.ProcessGuardLevel = 2;
+                        if (monitoring || gs.DaemonCount > 0)
+                        {
+                            s.ProcessGuardText = prefix + " · 常驻守护 · 运行中";
+                            s.ProcessGuardLevel = 0;
+                        }
+                        else
+                        {
+                            s.ProcessGuardText = "已配置 · 守护未运行";
+                            s.ProcessGuardLevel = 2;
+                        }
                     }
                     DateTime cleanAt;
                     if (!string.IsNullOrEmpty(gs.LastCleanupAt) && DateTime.TryParse(gs.LastCleanupAt, out cleanAt))
@@ -4145,22 +4407,26 @@ namespace WpsAutostartKiller
         private void KillAsync()
         {
             if (_layout == null) { LogLine("请先点『检测』。", Color.Khaki); return; }
-            string msg = "将执行以下动作：\r\n\r\n" +
-                         "1) 结束所有 WPS 进程（未保存内容会丢失）\r\n" +
-                         "2) 禁用并删除 WPS 计划任务\r\n" +
-                         "3) 清扫 Run / RunOnce 中的 WPS 项\r\n" +
-                         "4) 把 ksolaunch.exe 换成守卫壳（正常点图标仍可打开）\r\n" +
-                         "5) 对 5 处载荷施加文件 ACL，对安装根施加目录 ACL\r\n" +
-                         "6) 服务 wpscloudsvr 设为 Disabled" + (_isAdmin ? "" : "（非管理员会跳过）") + "\r\n\r\n" +
-                         "全过程可回滚（『恢复原装』）。确认继续？";
-            if (MessageBox.Show(this, msg, "确认关闭自启", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+
+            // v2.0.1：先选模式（all / keep-cloud），确认框在对话框里，避免二次弹窗。
+            string mode = Killer.AutostartAll;
+            try
             {
-                LogLine("已取消。", Color.Khaki);
+                using (AutostartForm f = new AutostartForm(delegate(string s) { LogLine(s); }))
+                {
+                    if (f.ShowDialog(this) != DialogResult.OK) { LogLine("已取消。", Color.Khaki); return; }
+                    mode = f.SelectedMode;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogLine("打开自启模式窗口失败：" + ex.Message, Color.Salmon);
                 return;
             }
+
             bool admin = _isAdmin;
             WpsLayout l = _layout;
-            RunAsync("关闭自启", delegate { Killer.Run(l, admin, LogLine); });
+            RunAsync("关闭自启（" + Killer.AutostartModeText(mode) + "）", delegate { Killer.Run(l, admin, mode, LogLine); });
         }
 
         private void RestoreAsync()
@@ -4376,6 +4642,10 @@ namespace WpsAutostartKiller
                 ProcessGuard.Status gs = ProcessGuard.Read();
                 string gm = ProcessGuard.NormalizeMode(gs.Mode);
                 sb.AppendLine("模式        : " + gm + "（" + ProcessGuard.ModeText(gm) + "）");
+                sb.AppendLine("触发方式    : " + gs.Trigger + "（" + ProcessGuard.TriggerText(gs.Trigger) + "）");
+                sb.AppendLine("当前阶段    : " + (string.IsNullOrEmpty(gs.Phase) ? "（无活跃实例）" : gs.Phase)
+                    + (string.IsNullOrEmpty(gs.LastExitAt) ? "" : "   上次退出 " + gs.LastExitAt
+                        + (string.IsNullOrEmpty(gs.LastExitReason) ? "" : "（" + gs.LastExitReason + "）")));
                 sb.AppendLine("已安装      : " + (ProcessGuard.IsInstalled() ? "是" : "否"));
                 sb.AppendLine("计划任务    : " + ProcessGuard.TaskName + "   " + (gs.TaskExists ? "存在" : "不存在"));
                 sb.AppendLine("守护进程    : " + gs.DaemonCount + " 个"
@@ -4393,6 +4663,42 @@ namespace WpsAutostartKiller
                 }
             }
             catch (Exception ex) { sb.AppendLine("读取进程清理状态异常：" + ex.Message); }
+            sb.AppendLine();
+
+            // v2.0.1：自启两模式现场
+            sb.AppendLine("[自启]");
+            try
+            {
+                int cloudTasks = 0, allTasks = 0;
+                foreach (WpsTask t in Tasks.Find())
+                {
+                    allTasks++;
+                    if (Killer.IsCloudRelated(t.Name + " " + t.Exec)) cloudTasks++;
+                }
+                int wpsRun = 0, cloudRun = 0;
+                foreach (RunValue r in RunScanner.Scan())
+                {
+                    if (!r.Matched) continue;
+                    wpsRun++;
+                    if (Killer.IsCloudRelated(r.Name + " " + r.Value)) cloudRun++;
+                }
+                sb.AppendLine("可用模式    : all / keep-cloud");
+                sb.AppendLine("云标记任务  : " + cloudTasks + " / " + allTasks + " 条");
+                sb.AppendLine("云标记 Run  : " + cloudRun + " / " + wpsRun + " 项");
+                sb.AppendLine("wpscloudsvr : " + (Svc.Exists ? (Svc.State + " / " + Svc.StartMode) : "未安装"));
+
+                string lastMode = "";
+                List<Restorer.BackupInfo> bl = Restorer.ListBackups();
+                foreach (Restorer.BackupInfo b in bl)
+                {
+                    if (b.Kind != "full") continue;
+                    Manifest mm = Manifest.Load(Path.Combine(b.Dir, "manifest.json"));
+                    if (mm != null) lastMode = mm.AutostartMode;
+                    break;
+                }
+                sb.AppendLine("上次自启模式: " + (string.IsNullOrEmpty(lastMode) ? "（未记录）" : Killer.AutostartModeText(lastMode)));
+            }
+            catch (Exception ex) { sb.AppendLine("读取自启状态异常：" + ex.Message); }
             sb.AppendLine();
 
             sb.AppendLine("[开机判定]");
@@ -4501,7 +4807,7 @@ namespace WpsAutostartKiller
                         "files", "fileRecords", "dirs",
                         "tasks", "taskNames", "taskXmls",
                         "service", "services", "runValues",
-                        "upgradeValues", "processGuard"
+                        "upgradeValues", "processGuard", "autostartMode"
                     };
                     foreach (string f in fields)
                     {

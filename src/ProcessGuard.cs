@@ -64,6 +64,8 @@ namespace WpsAutostartKiller
         public const string ModeAll = "all";
         public const string ModeKeepSync = "keep-sync";
         public const string ModeOff = "off";
+        public const string TriggerOnDemand = "ondemand";
+        public const string TriggerResident = "resident";
 
         private const string GuardExeName = "WpsProcessGuard.exe";
 
@@ -99,6 +101,10 @@ namespace WpsAutostartKiller
             public string GuardExeText = "缺失";
             public string RawState = "";
             public string Heartbeat = "";
+            public string Trigger = TriggerOnDemand;   // ondemand / resident
+            public string Phase = "";                  // monitoring / cleaning / exited
+            public string LastExitAt = "";
+            public string LastExitReason = "";
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -113,6 +119,9 @@ namespace WpsAutostartKiller
             catch { }
             string mode = JsonGet(cfg, "mode");
             s.Mode = string.IsNullOrEmpty(mode) ? ModeOff : mode;
+            // 旧配置没有 trigger → 视为按需（v2.0.1 的默认行为）
+            string trig = JsonGet(cfg, "trigger");
+            s.Trigger = string.IsNullOrEmpty(trig) ? TriggerOnDemand : trig;
 
             s.TaskExists = TaskExists(TaskName);
             s.DaemonCount = CountDaemons();
@@ -131,6 +140,9 @@ namespace WpsAutostartKiller
                 s.LastKilled = JsonGet(s.RawState, "lastKilled");
                 s.LastKept = JsonGet(s.RawState, "lastKept");
                 s.DaemonAlive = HeartbeatFresh(s.Heartbeat, 90);
+                s.Phase = JsonGet(s.RawState, "phase");
+                s.LastExitAt = JsonGet(s.RawState, "lastExitAt");
+                s.LastExitReason = JsonGet(s.RawState, "lastExitReason");
             }
             return s;
         }
@@ -320,6 +332,12 @@ namespace WpsAutostartKiller
         // ════════════════════════════════════════════════════════════════
         public static bool Install(string mode, int graceSeconds, Action<string> log)
         {
+            return Install(mode, graceSeconds, TriggerOnDemand, log);
+        }
+
+        /// <summary>v2.0.1：trigger = ondemand（按需，默认）| resident（旧常驻行为）。</summary>
+        public static bool Install(string mode, int graceSeconds, string trigger, Action<string> log)
+        {
             log("=== 安装进程清理守护 ===");
             string m = NormalizeMode(mode);
             if (m == ModeOff)
@@ -327,6 +345,8 @@ namespace WpsAutostartKiller
                 log("模式 " + (mode ?? "") + " 不是 all / keep-sync —— 按「不启用」处理，转为卸载守护。");
                 return Uninstall(log);
             }
+            bool onDemand = !string.Equals(NormalizeTrigger(trigger), TriggerResident, StringComparison.OrdinalIgnoreCase);
+            string trig = onDemand ? TriggerOnDemand : TriggerResident;
 
             // ★ 升级路径（P1 事故）：必须先结束旧守护，再复制新 exe。
             //   顺序反了的话，运行中的旧 exe 被 Windows 锁定 → 复制 Access denied →
@@ -351,6 +371,7 @@ namespace WpsAutostartKiller
                 j.Open();
                 j.Str("mode", m);
                 j.Str("graceSeconds", grace.ToString());
+                j.Str("trigger", trig);
                 j.Str("taskName", TaskName);
                 j.Str("installedAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 j.Str("guardExe", GuardExePath);
@@ -358,7 +379,7 @@ namespace WpsAutostartKiller
                 j.Close();
                 Directory.CreateDirectory(StateDir);
                 File.WriteAllText(ConfigPath, j.ToString(), Encoding.UTF8);
-                log("✔ 已写配置：" + ConfigPath + "（mode=" + m + "，grace=" + grace + "s）");
+                log("✔ 已写配置：" + ConfigPath + "（mode=" + m + "，grace=" + grace + "s，trigger=" + trig + "）");
             }
             catch (Exception ex)
             {
@@ -370,13 +391,19 @@ namespace WpsAutostartKiller
             bool taskOk = false;
             try
             {
-                string xml = BuildTaskXml(m, grace);
+                string xml = BuildTaskXml(m, grace, trig);
                 File.WriteAllText(TaskXmlPath, xml, Encoding.Unicode);   // UTF-16，schtasks /xml 需要
                 string o, e;
                 int rc = Shell.Run("schtasks.exe", "/create /tn " + Q(TaskName) + " /xml " + Q(TaskXmlPath) + " /f", 30000, out o, out e);
                 taskOk = rc == 0 && TaskExists(TaskName);
-                if (taskOk) log("✔ 已注册计划任务（XML）：" + TaskName + "  登录触发 + 延迟 15s + 异常重试 3 次");
-                else log("  计划任务 XML 注册未成功，改用 onlogon 方式：" + Trim1((o ?? "") + (e ?? "")));
+                if (taskOk)
+                {
+                    if (onDemand)
+                        log("✔ 已注册计划任务（XML）：" + TaskName + "  登录延迟 15s + 每 1 分钟唤醒 --auto + 异常重试 3 次");
+                    else
+                        log("✔ 已注册计划任务（XML）：" + TaskName + "  登录延迟 15s + 每 1 分钟唤醒 --daemon（常驻）+ 异常重试 3 次");
+                }
+                else log("  计划任务 XML 注册未成功：" + Trim1((o ?? "") + (e ?? "")));
             }
             catch (Exception ex)
             {
@@ -404,16 +431,31 @@ namespace WpsAutostartKiller
             // 立刻拉起守护（不等下次登录）
             // ★ 必须用 Detach.Start：普通 Process.Start 会让守护继承本进程的 stdout/stderr，
             //   调用方（PowerShell / CI / 便携脚本）等管道 EOF 就会一直挂到守护退出。
+            string runArgs = onDemand
+                ? ("--auto --mode=" + m + " --grace=" + grace)
+                : ("--daemon --mode=" + m + " --grace=" + grace);
             try
             {
-                string daemonArgs = "--daemon --mode=" + m + " --grace=" + grace;
-                Detach.Start(GuardExePath, daemonArgs, BinDir);
-                log("✔ 已启动守护进程：" + daemonArgs + "（已脱离调用方标准句柄）");
+                Detach.Start(GuardExePath, runArgs, BinDir);
+                log("✔ 已启动守护进程：" + runArgs + "（已脱离调用方标准句柄）");
             }
             catch (Exception ex)
             {
                 log("✘ 启动守护进程失败：" + ex.Message);
                 return false;
+            }
+
+            if (onDemand)
+            {
+                // 按需模式：WPS 没开时 --auto 会在毫秒级自行退出，
+                // 所以「有没有常驻进程」不能当成功判据 —— 任务已注册 + 配置已写就是成功。
+                Thread.Sleep(800);
+                int live = CountDaemons();
+                log(live > 0
+                    ? "✔ 按需守护正在监控（WPS 已开着）：" + live + " 个实例"
+                    : "✔ 按需守护已就绪（WPS 未运行时不会常驻，点图标/每分钟轮询时拉起）");
+                log("完成：WPS 关闭后 " + (grace <= 0 ? "立即" : (grace + " 秒内")) + "清理残留（" + ModeText(m) + "）。恢复原状请点『卸载守护』。");
+                return true;
             }
 
             Thread.Sleep(800);
@@ -680,6 +722,7 @@ namespace WpsAutostartKiller
             d["guardExePath"] = GuardExePath;
             d["configPath"] = ConfigPath;
             d["graceSeconds"] = grace;
+            d["trigger"] = string.IsNullOrEmpty(s.Trigger) ? TriggerOnDemand : s.Trigger;
             d["version"] = Program.Version;
             return d;
         }
@@ -696,6 +739,20 @@ namespace WpsAutostartKiller
             return ModeOff;
         }
 
+        /// <summary>ondemand | resident；其它值一律按 ondemand（v2.0.1 默认，也是旧配置的语义）。</summary>
+        public static string NormalizeTrigger(string trigger)
+        {
+            string t = (trigger ?? "").Trim().ToLowerInvariant();
+            if (t == TriggerResident) return TriggerResident;
+            return TriggerOnDemand;
+        }
+
+        public static string TriggerText(string trigger)
+        {
+            return string.Equals(NormalizeTrigger(trigger), TriggerResident, StringComparison.OrdinalIgnoreCase)
+                ? "常驻（旧行为）" : "按需（WPS 启动时拉起）";
+        }
+
         public static string ModeText(string mode)
         {
             string m = NormalizeMode(mode);
@@ -704,10 +761,19 @@ namespace WpsAutostartKiller
             return "未启用";
         }
 
-        private static string BuildTaskXml(string mode, int grace)
+        private static string BuildTaskXml(string mode, int grace, string trigger)
         {
+            bool onDemand = !string.Equals(NormalizeTrigger(trigger), TriggerResident, StringComparison.OrdinalIgnoreCase);
             string user = Acl.DomainUser;
-            string desc = "WPS Autostart Killer v" + Program.Version + " — WPS 残留进程清理守护（" + ModeText(mode) + "）";
+            string desc = "WPS Autostart Killer v" + Program.Version + " — WPS 残留进程清理守护（" + ModeText(mode)
+                        + "，" + (onDemand ? "按需" : "常驻") + "）";
+            // 每分钟唤醒：Task Scheduler 的重复间隔最小 1 分钟（PT15S 会被拒），
+            // 所以「点图标立即拉起」靠守卫壳启动钩子，这里只做兜底轮询。
+            string start = DateTime.Now.ToString("yyyy-MM-dd") + "T"
+                         + DateTime.Now.ToString("HH:mm") + ":00";
+            string action = onDemand
+                ? ("--auto --mode=" + mode + " --grace=" + grace)
+                : ("--daemon --mode=" + mode + " --grace=" + grace);
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-16\"?>");
             sb.AppendLine("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">");
@@ -721,6 +787,15 @@ namespace WpsAutostartKiller
             sb.AppendLine("      <UserId>" + XmlEsc(user) + "</UserId>");
             sb.AppendLine("      <Delay>PT15S</Delay>");
             sb.AppendLine("    </LogonTrigger>");
+            sb.AppendLine("    <TimeTrigger>");
+            sb.AppendLine("      <Enabled>true</Enabled>");
+            sb.AppendLine("      <StartBoundary>" + start + "</StartBoundary>");
+            sb.AppendLine("      <Repetition>");
+            sb.AppendLine("        <Interval>PT1M</Interval>");
+            sb.AppendLine("        <Duration>P3650D</Duration>");
+            sb.AppendLine("        <StopAtDurationEnd>false</StopAtDurationEnd>");
+            sb.AppendLine("      </Repetition>");
+            sb.AppendLine("    </TimeTrigger>");
             sb.AppendLine("  </Triggers>");
             sb.AppendLine("  <Principals>");
             sb.AppendLine("    <Principal id=\"Author\">");
@@ -755,7 +830,7 @@ namespace WpsAutostartKiller
             sb.AppendLine("  <Actions Context=\"Author\">");
             sb.AppendLine("    <Exec>");
             sb.AppendLine("      <Command>" + XmlEsc(GuardExePath) + "</Command>");
-            sb.AppendLine("      <Arguments>--daemon --mode=" + XmlEsc(mode) + " --grace=" + grace + "</Arguments>");
+            sb.AppendLine("      <Arguments>" + XmlEsc(action) + "</Arguments>");
             sb.AppendLine("    </Exec>");
             sb.AppendLine("  </Actions>");
             sb.AppendLine("</Task>");
