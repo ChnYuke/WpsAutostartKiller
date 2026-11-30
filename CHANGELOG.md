@@ -4,6 +4,43 @@
 
 ---
 
+## v2.0.1 — 2026-11-30
+
+两项优化：**进程清理守护改为「按需」**（不再开机常驻）与**关闭自启支持两模式**（`all` / `keep-cloud`）。
+
+### 新增
+
+- **按需守护（默认）**：守护新增 `--auto` 运行模式 —— WPS 启动时由**守卫壳**（`ksolaunch.exe`，v2.0.0 起已是自编译替身）立即拉起，进入 1 秒 tick 的监控；窗口消失满宽限期后清理（最多 3 轮 / 每轮 500 ms），然后**写完状态自动退出**。WPS 没开时不常驻。
+- **双通道触发**：计划任务 `WpsProcessGuard_<用户名>` 改为「登录（延迟 15s）+ 每 1 分钟」两个触发器，动作 `--auto`。**1 分钟是 Task Scheduler 的重复间隔下限**（`PT15S` 会被拒），所以轮询粒度只能到分钟级。
+- **启动钩子**：守卫壳在「判定为正常启动、转发给 `wpsoffice.exe` 之前」异步拉起 `WpsProcessGuard.exe --auto`（失败静默，绝不影响 WPS 启动），并在 `wps-guard.log` 记 `GUARD-START pid=…` / `GUARD-START-FAIL`。
+- **`--trigger=ondemand|resident`**：`--guard-install` 新增该参数，默认 `ondemand`；`resident` 保留 v2.0.0 的常驻 `--daemon` 行为（兼容用，不推荐）。`guard.json` 新增 `trigger` 字段（旧配置缺字段视为 `ondemand`）。
+- **状态新增**：`guard-state.json` 增加 `phase`（`monitoring` / `cleaning` / `exited`）与 `lastExitAt` / `lastExitReason`；`--guard-status` 增加「触发方式」「当前阶段」两行；GUI 状态行按触发方式显示 `按需守护 · 待 WPS 启动` / `按需守护 · 正在监控 WPS` / `常驻守护 · 运行中`。
+- **关闭自启两模式**：新增 `--kill-autostart <all|keep-cloud>` 与只读的 `--autostart-status`；GUI「关闭自启」改为先弹 `AutostartForm` 选模式。`keep-cloud` 保留：`wpscloudsvr` 服务（启动类型与状态一律不动）、名称/命令含云标记的 Run/RunOnce 与计划任务、`%LOCALAPPDATA%\Kingsoft\WPS Cloud Files\update` 目录锁，且应用时不结束 `wpscloudsvr.exe` / `wpscloudlaunch.exe`。云标记正则：`wpscloud|wpscloudsvr|wpscloudlaunch|wps cloud|cloudfiles|qing|kdocs|金山文档|云盘|云同步`。
+- **备份 manifest 新增 `autostartMode`**：记录该次封锁用的是 `all` 还是 `keep-cloud`（未执行时为空），恢复时日志会打印出来；两种模式共用同一套「恢复原装」。
+- **脚本参数**：`Wps-ProcessGuard.ps1` 增 `-Trigger <ondemand|resident>`（默认 ondemand，安装时透传 `--trigger`，`-Status` 输出触发方式/阶段）；`WPS-Autostart-Portable.ps1` 增 `-AutostartMode <all|keep-cloud>`（配 `-Apply`；显式给出时转调 `--kill-autostart`，主程序缺失则回退到脚本内置流程并按云标记过滤）与只读的 `-AutostartStatus`。
+
+### 变更
+
+- 版本号 → **2.0.1**：窗口标题、`--selftest`、`guard.json` 的 `version`、CHANGELOG 同步。
+- 计划任务动作由 `--daemon --mode=… --grace=…` 改为 `--auto …`（`resident` 仍为 `--daemon`）；任务 XML 的触发器由 1 个变 2 个（`ondemand`）。
+- 「安装成功」的判据变了：按需模式**不再检查「守护进程数 > 0」**（WPS 没开时本就应为 0），改为确认任务已注册。
+- 覆盖范围说明写进文档：装过「关闭自启」的机器点图标启动 WPS 会**立即**拉起守护；**没装守卫壳**的机器只能靠 1 分钟轮询，短会话最坏约 **60 秒**才补清（补清日志 `reason=residual-on-demand`）。UI 关掉后清理仍需等宽限期（默认 1 秒，可设 0）。
+
+### 修复
+
+- 按需模式下不再有「开机常驻进程」；`--auto` 单次生命周期结束即退出，避免用户以为后台一直挂着东西。
+- 守卫壳新钩子「失败静默」：拉不起守护只记 `GUARD-START-FAIL`，不阻塞、不报错、不影响 WPS 正常打开。
+
+### 已知限制
+
+1. **未装守卫壳时最坏 ~60 秒**：轮询粒度受 Task Scheduler 限制（最小 1 分钟），短会话（<60s 直接启动又关掉）要等下一轮补清；装了「关闭自启」的机器走启动钩子，基本是「点图标即拉起」。
+2. **`keep-cloud` 的代价**：云组件自更新目录（`WPS Cloud Files\update`）不锁，云组件仍可自行升级；`wpscloudsvr` 服务也保持原状（可能随开机启动）。
+3. **按需模式监控期间会常驻**：WPS 开着时守护就在跑（这是设计目标），关掉并清完才退出。
+4. **`resident` 仍可用但不推荐**：常驻会一直在后台 tick，和「按需」的省资源目标相反。
+5. 仍只实测用户级安装 + WPS 12.1.0.29690；`Program Files` 全局安装、Windows 7 未验证。
+
+---
+
 ## v2.0.0 — 2026-11-29
 
 两条新能力：**关闭 WPS 后清理后台进程**（可完整恢复原状）与**备份按版本恢复**。

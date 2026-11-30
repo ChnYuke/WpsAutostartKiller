@@ -7,10 +7,10 @@
 ![runtime](https://img.shields.io/badge/.NET%20Framework-4.0%2B-512BD4)
 ![lang](https://img.shields.io/badge/C%23%20%2B%20PowerShell-239120)
 ![license](https://img.shields.io/badge/license-MIT-green)
-![version](https://img.shields.io/badge/version-2.0.0-blue)
+![version](https://img.shields.io/badge/version-2.0.1-blue)
 ![ai-generated](https://img.shields.io/badge/AI--generated-yes-orange)
 
-**当前版本：v2.0.0（2026-11-29）。** 相比 v1.5 新增两件事：**「关闭 WPS 后清理后台进程」**（`all` / `keep-sync` 两档模式，可一键恢复原状）和**「备份按版本恢复」**（GUI 里挑任意一份 `backup-*` 回滚，CLI 用 `--backup-list` / `--restore-backup`）。详见 [关闭 WPS 后清理后台进程](#关闭-wps-后清理后台进程) 与 [备份与按版本恢复](#备份与按版本恢复)。
+**当前版本：v2.0.1（2026-11-30）。** v2.0.0 带来了**「关闭 WPS 后清理后台进程」**（`all` / `keep-sync` 两档）与**「备份按版本恢复」**；v2.0.1 又做了两项优化：**进程清理守护改为「按需」**（WPS 启动时才拉起、清理完自动退出，不再开机常驻）与**「关闭自启两模式」**（`all` 全关 / `keep-cloud` 保留云同步与云盘自启）。详见 [关闭 WPS 后清理后台进程](#关闭-wps-后清理后台进程)、[关闭自启：all 与 keep-cloud](#关闭自启all-与-keep-cloud) 与 [备份与按版本恢复](#备份与按版本恢复)。
 
 
 ---
@@ -42,6 +42,7 @@
 - [两种形态，挑一个](#两种形态挑一个)
 - [快速开始](#快速开始)
 - [界面说明](#界面说明)
+- [关闭自启：all 与 keep-cloud](#关闭自启all-与-keep-cloud)
 - [禁用 WPS 升级](#禁用-wps-升级)
 - [关闭 WPS 后清理后台进程](#关闭-wps-后清理后台进程)
 - [完整可回滚](#完整可回滚)
@@ -63,7 +64,7 @@ WPS Office 会在开机后自己启动。你在「任务管理器 → 启动」�
 
 1. **开机不启动 WPS** —— 但桌面 / 开始菜单 / 任务栏固定图标照常能打开，图标也是原来的 WPS 图标
 2. **封死升级通道** —— 让它检测不到新版本，不会偷偷升级（可选，手动版与自动版都支持）
-3. **关掉 WPS 后不留后台进程** —— 主窗口关掉后 `wps.exe` / `promecefpluginhost.exe` / `wpscloudsvr.exe` 还挂在那里；可选装一个守护，按 `all`（全清）或 `keep-sync`（保留同步云盘）两档模式清掉（v2.0 新增，可选）
+3. **关掉 WPS 后不留后台进程** —— 主窗口关掉后 `wps.exe` / `promecefpluginhost.exe` / `wpscloudsvr.exe` 还挂在那里；可选装一个**按需守护**，按 `all`（全清）或 `keep-sync`（保留同步云盘）两档模式清掉（v2.0 起）
 4. **随时完整恢复原装** —— 一条命令回到动手前的状态，文件哈希逐字一致；进程清理也可以单独卸载回原状
 
 ---
@@ -109,7 +110,7 @@ wps.exe /prometheus /from=autostart_after_install
 | 闸 | 目标 | 手段 | 权限 |
 |---|---|---|---|
 | 闸1 | 两条计划任务 | `schtasks /change /disable` + `/delete` | 管理员（DACL 受限时必需） |
-| 闸2 | `wpscloudsvr` 服务 | `sc config ... start= disabled` | 管理员 |
+| 闸2 | `wpscloudsvr` 服务 | `sc config ... start= disabled` | 管理员（**`keep-cloud` 模式跳过此闸**） |
 | 闸3 | 4 个更新/自启载荷 | `icacls /deny` 精确权限位 | 本人账户即可（用户级安装） |
 | 闸4 | 根目录 `ksolaunch.exe` 这个共用入口 | 换成自编译守卫壳 | 本人账户即可 |
 | 闸5 | 升级检测的三处服务器地址 | 注册表改指向 `127.0.0.1:9` | 本人账户即可 |
@@ -155,9 +156,9 @@ v2.0 起**两种形态都能用进程清理**：GUI 点「进程清理…」，�
 双击 dist\WpsAutostartKiller.exe
    → 点「检测」      确认它认出了你的 WPS 版本目录
    → 点「备份」      生成 backup-<时间戳> 目录（务必保留）
-   → 想关开机自启：点「关闭自启」
+   → 想关开机自启：点「关闭自启」→ 选 `关闭全部` 或 `保留云同步与云盘`（v2.0.1）
    → 想封升级通道：点「禁用升级」
-   → 想关掉 WPS 后不留后台进程：点「进程清理…」→ 选一档 → 应用（v2.0 新增，可选）
+   → 想关掉 WPS 后不留后台进程：点「进程清理…」→ 选一档 → 应用（v2.0 起；默认按需触发）
    → 两个都想做：各点一次，互相独立，顺序随意
    → 重启电脑，观察开机后 WPS 有没有自己出来
 ```
@@ -216,12 +217,65 @@ powershell -ExecutionPolicy Bypass -File .\WPS-Autostart-Portable.ps1 -RestoreBa
 - **按钮**：9 个，分两行 —— 第 1 行 检测 · 备份 · 关闭自启 · 恢复原装；第 2 行 禁用升级 · 恢复升级 · **进程清理…** · **备份管理…** · 打开日志目录
 - **底部**：带时间戳的实时日志
 
-「进程清理」行只在装了守护时才有内容，四种显示：`未启用`（灰）/ `全清 · 守护运行中`（绿）/ `保留同步云盘 · 守护运行中`（绿）/ `已配置 · 守护未运行`（红）；有过清理记录时后面还会追加 `上次清理 hh:mm:ss`。
+「进程清理」行只在装了守护时才有内容。v2.0.1 起按**触发方式**显示不同文案：
+
+| 显示 | 含义 |
+|---|---|
+| `未启用`（灰） | 没装守护，或 `mode=off` |
+| `按需守护 · 待 WPS 启动`（绿） | `trigger=ondemand`，当前没有守护实例在跑（WPS 没开，正常） |
+| `按需守护 · 正在监控 WPS`（绿） | `trigger=ondemand` 且有新鲜心跳（WPS 开着，守护在监控） |
+| `常驻守护 · 运行中`（绿） | `trigger=resident`（旧行为）且进程在 |
+| `已配置 · 守护未运行`（红） | 配置在，但按需/常驻都没跑起来 |
+
+有过清理记录时后面还会追加 `上次清理 hh:mm:ss`。
 
 非管理员时顶部会显示黄条并提供「以管理员重启」。用户级安装（`%LOCALAPPDATA%`）普通权限即可完成绝大部分操作；`Program Files` 全局安装必须管理员。
 
 ---
 
+## 关闭自启：all 与 keep-cloud
+
+> v2.0.1 起，「关闭自启」不再是单一动作，而是两种模式。两种模式都能用「恢复原装」完整回退，恢复逻辑完全一样。
+
+| | `all`（关闭全部，默认） | `keep-cloud`（保留云同步与云盘） |
+|---|---|---|
+| WPS 计划任务（更新 / 登录自启） | 禁用 + 删除 | 禁用 + 删除（云标记任务保留） |
+| `Run` / `RunOnce` 里的 WPS 项 | 全部清理 | 只清非云项；名称或命令含云标记的保留 |
+| 主入口 `ksolaunch.exe` | 换成守卫壳（图标照用） | 同左 |
+| 更新器 / 载荷 ACL | 锁死 | 同左 |
+| `wpscloudsvr` 服务 | 设 `Disabled` 并停止 | **完全不动**（启动类型与运行状态保持原样） |
+| `%LOCALAPPDATA%\Kingsoft\WPS Cloud Files\update` 目录锁 | 加锁（挡住云组件自更新） | **不加锁** |
+| 应用时结束的进程 | 含 `wpscloudsvr.exe` / `wpscloudlaunch.exe` | **保留**这两个进程 |
+
+**云标记**（大小写不敏感，任务是「名称 + 动作路径」、Run 项是「值名 + 值内容」、进程看名字，命中任一即算云相关）：
+
+```
+wpscloud, wpscloudsvr, wpscloudlaunch, wps cloud, cloudfiles,
+qing, kdocs, 金山文档, 云盘, 云同步
+```
+
+**怎么选**：
+
+- 只用本地 Office、想让 WPS 彻底安静 → `all`（默认）。
+- 还在用**云文档 / 云盘**，不希望关自启把同步也弄失效 → `keep-cloud`。代价是：云组件仍可自行升级（`WPS Cloud Files\update` 没锁），`wpscloudsvr` 服务也可能随开机启动。
+
+**怎么执行**：
+
+```powershell
+dist\WpsAutostartKiller.exe --autostart-status                  # 只读：看当前任务/服务/守卫壳/云标记项
+dist\WpsAutostartKiller.exe --kill-autostart all                # 关闭全部（= GUI 默认）
+dist\WpsAutostartKiller.exe --kill-autostart keep-cloud         # 保留云同步与云盘
+
+cd scripts
+.\WPS-Autostart-Portable.ps1 -AutostartStatus                    # 只读状态
+.\WPS-Autostart-Portable.ps1 -Apply -AutostartMode all           # 显式指定模式（转调 --kill-autostart）
+.\WPS-Autostart-Portable.ps1 -Apply -AutostartMode keep-cloud
+```
+
+> GUI 里点「关闭自启」会先弹一个对话框让你二选一；日志开头会打印 `自启模式：all|keep-cloud`。
+> 备份 manifest 新增 `autostartMode` 字段记录这次用的是哪一档；恢复时日志会回显它（不影响恢复动作）。
+
+---
 ## 禁用 WPS 升级
 
 WPS 的升级检测是三步链路：
@@ -322,11 +376,29 @@ wpscloudsvr.exe × 1        ← 属主是当前用户，普通权限就能结束
 
 **清理顺序**：**云服务（`wpscloudsvr` / `wpscloudlaunch`）→ 编辑器 → 周边 → 更新器**（`updatepolicy` 属**周边**组，随周边一起清，顺序差别不影响结果）。先动云服务是因为它会自己拉起隐藏宿主，顺序反了就会出现「刚杀完编辑器，云服务又把 `wps.exe` 拉回来」的拉锯。
 
-守护常驻，每 1 秒 tick 一次，单实例（互斥体 `Local\WpsAutostartKiller.Guard`）；已经在跑时再启动只会打印「已有守护实例」然后退出。
+### 守护什么时候在跑（v2.0.1：按需）
+
+v2.0.1 起默认**按需**（`trigger=ondemand`），不再开机常驻：
+
+| 时刻 | 守护状态 |
+|---|---|
+| WPS 没开、也没到轮询点 | **没有常驻进程**（任务里可能偶见 <1s 的实例，正常） |
+| 你点图标启动 WPS（装过「关闭自启」，`ksolaunch.exe` 是守卫壳） | 守卫壳在转发前**立即**拉起 `WpsProcessGuard.exe --auto`（通常 1–3 秒内可见） |
+| 到轮询点（计划任务，**最小 1 分钟**一次） | 任务拉起 `--auto`：WPS 没开 → 毫秒级退出；开着 → 进入监控 |
+| WPS 开着 | 守护常驻监控（1 秒 tick），这就是要它干活的时候 |
+| 关掉 WPS 且过了宽限期 | 清理（最多 3 轮 / 500 ms）→ 写 `phase=exited` → **自动退出** |
+
+**两条通道的取舍（别当成「绝对即时」）**：
+
+- 装了「关闭自启」→ `ksolaunch.exe` 是守卫壳 → 点图标启动会**立即**拉起守护；
+- **没装守卫壳**（或直接用 `wps.exe` / 文件关联启动）→ 只能靠**每分钟**轮询：短会话（启动不到 1 分钟就关掉）最坏要等约 **60 秒**才补清，日志里是 `reason=residual-on-demand`。
+
+> `--trigger=resident` 可装回 v2.0.0 的常驻行为（`--daemon`，一直 tick）—— 兼容用，不推荐。
+> 单实例互斥体 `Local\WpsAutostartKiller.Guard`：已有实例在管时，新的 `--auto` 直接退出 0。
 
 ### 装 / 查 / 卸
 
-**GUI**：点「进程清理…」→ 三选一（不启用 / 全清 / 保留同步与云盘）→ 设宽限期 → 「应用」。对话框里还有「立即清理一次」「卸载守护」「查看日志」。
+**GUI**：点「进程清理…」→ 三选一（不启用 / 全清 / 保留同步与云盘）→ 设宽限期 → 「应用」。v2.0.1 起对话框里还有一行**高级选项**「常驻模式（旧行为，不推荐）」，勾上等于 --trigger=resident；默认不勾 = 按需。对话框另有「立即清理一次」「卸载守护」「查看日志」。
 
 **命令行**：
 
@@ -334,6 +406,7 @@ wpscloudsvr.exe × 1        ← 属主是当前用户，普通权限就能结束
 dist\WpsAutostartKiller.exe --guard-status                        # 看状态
 dist\WpsAutostartKiller.exe --guard-install all --grace=1          # 装 / 切成全清
 dist\WpsAutostartKiller.exe --guard-install keep-sync --grace=1    # 装 / 切成保留同步
+dist\WpsAutostartKiller.exe --guard-install all --grace=1 --trigger=resident   # 装回常驻（不推荐）
 dist\WpsAutostartKiller.exe --guard-once all                       # 立即清一次（不装守护）
 dist\WpsAutostartKiller.exe --guard-uninstall                      # 卸载（= 恢复原状）
 ```
@@ -362,12 +435,14 @@ cd scripts
 | 项 | 值 |
 |---|---|
 | 计划任务名 | `WpsProcessGuard_<用户名>`（不加前导 `\`，如 `WpsProcessGuard_YEHY`） |
-| 触发 | 登录后延迟 15 秒，`InteractiveToken` + `LeastPrivilege` |
+| 触发方式 | `ondemand`（默认，按需）/ `resident`（常驻，旧行为）；见下面「守护什么时候在跑」 |
+| 触发器 | `ondemand`：登录后延迟 15 秒 **+ 每 1 分钟**；`resident`：只有登录触发 |
+| 任务动作 | `ondemand`：`WpsProcessGuard.exe --auto`；`resident`：`--daemon` |
 | 任务设置 | `ExecutionTimeLimit=PT0S`（不限时长）、`MultipleInstancesPolicy=IgnoreNew`、失败重试 3 次 |
 | 状态目录 | `%LOCALAPPDATA%\Kingsoft\WpsAutostartKiller\` |
 | 守护程序 | `…\WpsAutostartKiller\bin\WpsProcessGuard.exe` |
-| 安装配置 | `…\guard.json`（`mode` / `graceSeconds` / `taskName` / `installedAt` / `guardExe` / `version`） |
-| 心跳状态 | `…\guard-state.json`（每 5 秒落盘：pid、uiAlive、上次清理时间/原因/数量/名单） |
+| 安装配置 | `…\guard.json`（`mode` / `graceSeconds` / `trigger` / `taskName` / `installedAt` / `guardExe` / `version`） |
+| 心跳状态 | `…\guard-state.json`（pid、uiAlive、`phase`=monitoring/cleaning/exited、上次清理时间/原因/数量/名单、`lastExitAt` / `lastExitReason`） |
 | 运行日志 | `…\guard.log`（超过 1 MB 轮转为 `guard.log.1`） |
 | 任务 XML 留档 | `…\guard-task.xml` |
 
@@ -410,6 +485,8 @@ scripts\Wps-ProcessGuard.ps1 -Uninstall
 3. **以管理员身份运行的 WPS 不受约束。** 守护以当前用户身份运行，结束不了提权进程。
 4. **卸载不会自动清残留进程。** 需要的话先 `--guard-once all` 再卸载。
 5. **`keep-sync` 下还留着 `wps.exe` 不代表漏杀。** 那是云服务拉起的宿主，按父进程链整枝保留（日志里是 `[KEEP] … cloud-host`，`kept` 记成 `wps#5260(cloud-host@p1)`）；要一个不留就用 `all`。
+6. **未装守卫壳时最坏 ~60 秒才补清（v2.0.1）。** 轮询粒度受 Task Scheduler 限制（最小 1 分钟）：没装「关闭自启」/ 直接用 `wps.exe` 启动的机器，短会话要等下一轮；装了守卫壳的点图标启动是立即拉起。UI 关掉后还要等宽限期（默认 1 秒，可设 0）。
+7. **按需 ≠ 永不在后台。** WPS 开着时守护就在跑（这是它的工作状态），关掉并清完才退出。
 
 ---
 
@@ -603,10 +680,12 @@ dist\WpsAutostartKiller.exe --selftest
 | `--upgrade-state` | 只看升级通道三态 | 0 |
 | `--upgrade-disable` / `--upgrade-restore` | 禁用 / 恢复升级（幂等） | 0 / 1 |
 | `--upgrade-test` | 改 → 读回 → 立刻还原 → 再读回，全程断言 | 0 / 1 |
-| `--guard-status` | 打印进程清理状态（模式 / 任务 / 守护进程数 / 心跳 / 上次清理） | 0 |
-| `--guard-install all\|keep-sync [--grace=N]` | 安装并启动进程清理守护（`N` 默认 **1**，范围 0–120；`0` = 立即） | 0 / 1 |
+| `--guard-status` | 打印进程清理状态（模式 / 任务 / 守护进程数 / 心跳 / 上次清理 / **触发方式** / **当前阶段**） | 0 |
+| `--guard-install all\|keep-sync [--grace=N] [--trigger=ondemand\|resident]` | 安装进程清理守护。`N` 默认 **1**（0–120，`0` = 立即）；`--trigger` 默认 `ondemand`（按需：WPS 启动时拉起、清理完退出），`resident` = 旧常驻行为 | 0 / 1 |
 | `--guard-uninstall` | 卸载守护并删除计划任务（= 恢复原状） | 0 / 1 |
 | `--guard-once all\|keep-sync` | 立即按模式清理一次（转调守护 `--once`）。退出码：`0` 干净（`all` 必须 0 残留；`keep-sync` 允许只剩 cloud-host），`1` 有真残留或杀不掉 | 0 / 1 |
+| `--kill-autostart all\|keep-cloud` | 关闭自启（GUI 按钮的等价命令）：`all` 全关；`keep-cloud` 保留云同步与云盘的自启 | 0 / 1 |
+| `--autostart-status` | 只读：打印任务数 / 服务启动类型 / 守卫壳 / 云标记项，便于确认当前是哪一档 | 0 |
 | `--backup-list` | 列出所有备份：序号 / 时间 / 类型 / 进程模式 / 升级 / 文件数 / 大小 / 目录 | 0 |
 | `--manifest-check <dir\|latest\|#N>` | 备份体检：解析 manifest、核对 `taskXmls` / `files` / `dirs` 是否存在、路径是否被转义吃掉（TAB/LF/CR）。只读 | 0 / 1 |
 | `--restore-backup <dir\|latest\|#N> [--with-upgrade]` | 从指定备份恢复；`--with-upgrade` 顺带回写升级地址。`0` = 无硬失败（可能含权限告警，如任务重建被 DACL 拒绝）；`1` = 有硬失败 | 0 / 1 |
@@ -740,6 +819,12 @@ A：先点「检测」，看输出里的 `版本目录` / `安装根` / `office6
 
 **Q：WPS 明明关了，任务管理器里还有 `wps.exe` / `promecefpluginhost.exe` / `wpscloudsvr.exe`？**
 A：这不是自启，是「窗口关了进程没退」。v2.0 的「进程清理…」就是干这个的：装守护后，主窗口消失 **1 秒**（默认宽限，可调 0–120；`0` = 立即）就按模式清掉。想保留云同步就选 `keep-sync`（保留 `wpscloudsvr.exe` / `wpscloudlaunch.exe`）。
+
+**Q：装了按需守护，为什么 WPS 没开时看不到 WpsProcessGuard 进程？**
+A：这正是 v2.0.1 的设计：`trigger=ondemand` 不常驻。WPS 启动时由守卫壳立即拉起、清理完写 `phase=exited` 后退出；WPS 没开时只有计划任务每分钟唤醒一次（WPS 没开就毫秒级退出）。任务管理器里偶尔闪一下 <1s 的实例是正常的。
+
+**Q：关了 WPS 之后到底多久会清？**
+A：分两段。① 触发：装了「关闭自启」→ 点图标启动 WPS 会立即拉起守护；**没装守卫壳**只能等每分钟轮询，短会话最坏约 **60 秒**。② 清理：守护在跑的话，主窗口全消失后再等宽限期（默认 **1 秒**，可设 0 = 立即）。所以「关掉即清」在装过守卫壳的机器上基本成立，在没装的机器上最坏约 60 秒。
 
 **Q：装了进程清理，以后怎么彻底去掉？**
 A：点「进程清理…」→「卸载守护」，或跑 `WpsAutostartKiller.exe --guard-uninstall`。判定干净看三条：计划任务 `WpsProcessGuard_<用户名>` 不存在、守护进程数 0、`guard.json` 不存在。这个功能本来就没改 WPS 文件，所以卸载即原状。
