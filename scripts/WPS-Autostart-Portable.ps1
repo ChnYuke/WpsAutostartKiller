@@ -3,7 +3,7 @@
     WPS-Autostart-Portable.ps1
     =====================================================================
     通用版：不写死任何路径 / 任务名 / 哈希，可在任意电脑上直接跑。
-    版本：v2.0.0（新增「进程清理守护」与「按版本恢复备份」，与 GUI/CLI 完全互通）
+    版本：v2.0.1（按需守护 + 关闭自启两模式；v2.0 的「进程清理守护」「按版本恢复备份」仍互通）
 
     能自动适应的情况：
       * 用户级安装   %LOCALAPPDATA%\Kingsoft\WPS Office\<版本>\
@@ -34,6 +34,15 @@
     ⚠ v2.0 起 -ProcessMode 是**独立动作**：只要给了 -ProcessMode，本次只做进程清理，
       并忽略 -Apply（会打印一行提示）。想「封锁 + 装守护」请分两步跑：先 -Apply，再 -ProcessMode all。
       这样设计是为了避免「只想装个守护，结果把自启封锁也做了」的误伤。
+
+    用法（v2.0.1 新增：关闭自启两模式 / 状态）：
+        .\WPS-Autostart-Portable.ps1 -AutostartStatus                     # 只读：看任务/服务/守卫壳/云标记项
+        .\WPS-Autostart-Portable.ps1 -Apply -AutostartMode all            # 关闭全部 WPS 自启（默认）
+        .\WPS-Autostart-Portable.ps1 -Apply -AutostartMode keep-cloud     # 保留云同步/云盘自启，其余照关
+
+    ⚠ 进程清理守护 v2.0.1 起默认「按需」：WPS 启动时由守卫壳拉起、清理完自动退出；
+      未装守卫壳的机器只能靠计划任务每分钟轮询，短会话最坏约 60 秒才补清。
+      用 .\Wps-ProcessGuard.ps1 -Trigger resident 可以装回常驻（不推荐）。
 
     注意：-RestoreBackup 的序号写法 '#2' 必须加引号 —— PowerShell 里 # 是注释符，
           不加引号会被当成注释吞掉（直接写 2 也可以，脚本会自动补成 #2）。
@@ -66,6 +75,13 @@ param(
     # 打印守护状态（模式 / 任务 / 守护进程数 / 心跳 / 上次清理）
     [switch]$ProcessModeStatus,
 
+    # ── v2.0.1 关闭自启两模式 ──
+    # all（默认）= 关掉全部 WPS 自启；keep-cloud = 保留云同步与云盘的自启，其余照关。
+    # 给 -Apply 配上它时优先转调主程序 --kill-autostart（同一套实现）；主程序缺失才回退到脚本内置流程 + 云标记过滤。
+    [string]$AutostartMode = 'all',
+    # 只读：打印当前自启相关的模式状态（任务数 / 服务启动类型 / 守卫壳 / 云标记项）
+    [switch]$AutostartStatus,
+
     # ── v2.0 备份版本恢复 ──
     # 列出所有备份（序号 / 时间 / 目录 / 类型 / 模式 / 升级 / 文件数）
     [switch]$BackupList,
@@ -83,6 +99,16 @@ $Me    = "$env:USERDOMAIN\$env:USERNAME"
 $Fail  = 0
 # 调用外部 exe 的超时（秒）。超过就 kill 并报错，绝不无限等。
 $script:ProcTimeoutSeconds = 30
+
+# v2.0.1：云同步/云盘相关的「云标记」。keep-cloud 模式下，命中任一标记的任务 / Run 值 / 进程一律保留。
+# 匹配对象：任务名 + 任务动作、Run/RunOnce 的值名 + 值内容、进程名（大小写不敏感）。
+$script:CloudRegex = 'wpscloud|wpscloudsvr|wpscloudlaunch|wps cloud|cloudfiles|qing|kdocs|金山文档|云盘|云同步'
+
+function Test-CloudMarked {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return ($Text -match $script:CloudRegex)
+}
 
 function Say {
     param([string]$M, [string]$L = 'INFO')
@@ -303,19 +329,17 @@ function Show-ProcessGuardStatus {
     return 0
 }
 
-# 生成守护任务 XML（UTF-16）。LogonTrigger 必须带 <UserId>当前用户</UserId>：
-# 缺了它等于「任意用户登录」触发器，非提权注册会被拒（Access is denied，2026-11-29 本机实测）。
+# 生成守护任务 XML（UTF-16）。两个关键点：
+#   ① LogonTrigger 必须带 <UserId>当前用户</UserId>，缺了它等于「任意用户登录」触发器，
+#      非提权注册会被拒（Access is denied，2026-11-29 本机实测）；
+#   ② v2.0.1 起默认「按需」：动作是 `--auto`，触发器 = 登录（延迟 15s）+ 每分钟轮询（PT1M）。
+#      Task Scheduler 的重复间隔最小 1 分钟，所以只能是 PT1M。
 function New-GuardTaskXml {
-    param([string]$Exe, [string]$Mode, [int]$Grace, [string]$OutFile)
+    param([string]$Exe, [string]$Mode, [int]$Grace, [string]$OutFile, [string]$Trigger = 'ondemand')
     $u = "$env:USERDOMAIN\$env:USERNAME"
-    $xml = @"
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Author>WpsAutostartKiller</Author>
-    <Description>WPS Autostart Killer v2.0.0 — WPS 残留进程清理守护</Description>
-    <URI>\$GuardTaskName</URI>
-  </RegistrationInfo>
+    $startBoundary = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+    if ($Trigger -eq 'resident') {
+        $triggers = @"
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
@@ -323,7 +347,38 @@ function New-GuardTaskXml {
       <Delay>PT15S</Delay>
     </LogonTrigger>
   </Triggers>
-  <Principals>
+"@
+        $argLine = "--daemon --mode=$Mode --grace=$Grace"
+    } else {
+        $triggers = @"
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$u</UserId>
+      <Delay>PT15S</Delay>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Enabled>true</Enabled>
+      <StartBoundary>$startBoundary</StartBoundary>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <Duration>P3650D</Duration>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>
+  </Triggers>
+"@
+        $argLine = "--auto --mode=$Mode --grace=$Grace"
+    }
+    $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>WpsAutostartKiller</Author>
+    <Description>WPS Autostart Killer v2.0.1 — WPS 残留进程清理守护（$Trigger）</Description>
+    <URI>\$GuardTaskName</URI>
+  </RegistrationInfo>
+$triggers  <Principals>
     <Principal id="Author">
       <UserId>$u</UserId>
       <LogonType>InteractiveToken</LogonType>
@@ -356,7 +411,7 @@ function New-GuardTaskXml {
   <Actions Context="Author">
     <Exec>
       <Command>$Exe</Command>
-      <Arguments>--daemon --mode=$Mode --grace=$Grace</Arguments>
+      <Arguments>$argLine</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -364,17 +419,17 @@ function New-GuardTaskXml {
     Set-Content -LiteralPath $OutFile -Value $xml -Encoding Unicode
     return $OutFile
 }
-
 # 安装/切换守护：优先 --guard-install；否则生成 XML + schtasks /create + 启动守护进程
 function Install-ProcessGuard {
     param([string]$Mode, [switch]$WhatIfOnly)
     if ($Mode -eq 'off') { return (Uninstall-ProcessGuard -WhatIfOnly:$WhatIfOnly) }
 
-    Step ('v2.0 安装/切换进程清理守护（模式: ' + $Mode + '，宽限 1 秒，可调 0-120）')
+    Step ('v2.0.1 安装/切换进程清理守护（模式: ' + $Mode + '，宽限 1 秒（可调 0-120），触发: 按需 ondemand）')
     $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
     if ($killer) {
-        if ($WhatIfOnly) { Show-Cmd ($killer + ' --guard-install ' + $Mode + ' --grace=1'); return 0 }
-        return (Invoke-ProjectExe $killer @('--guard-install', $Mode, '--grace=1'))
+        $kArgs = @('--guard-install', $Mode, '--grace=1', '--trigger=ondemand')
+        if ($WhatIfOnly) { Show-Cmd ($killer + ' ' + ($kArgs -join ' ')); return 0 }
+        return (Invoke-ProjectExe $killer $kArgs)
     }
 
     Say '未找到 WpsAutostartKiller.exe，改用 schtasks 等价命令（XML 方式，与程序一致）：' 'WARN'
@@ -384,10 +439,9 @@ function Install-ProcessGuard {
         return 1
     }
     $xmlFile = Join-Path $StateDir 'guard-task.xml'
-    $start   = 'Start-Process "' + $guard + '" -ArgumentList "--daemon","--mode=' + $Mode + '","--grace=1" -WindowStyle Hidden'
-    Show-Cmd ('# 1) 生成 UTF-16 任务 XML → ' + $xmlFile)
+    Show-Cmd ('# 1) 生成 UTF-16 任务 XML（登录 + 每分钟轮询，动作 --auto）→ ' + $xmlFile)
     Show-Cmd ('schtasks /create /tn "' + $GuardTaskName + '" /xml "' + $xmlFile + '" /f')
-    Show-Cmd $start
+    Show-Cmd '（按需模式不常驻：无需手工启动；WPS 启动时由守卫壳拉起，平时由计划任务每分钟唤醒）'
     Say '别用 schtasks /tr … /sc onlogon 形式：那种写法是「任意用户登录」触发器，非提权会被拒（Access is denied）。' 'INFO'
     if ($WhatIfOnly) { return 0 }
 
@@ -395,25 +449,20 @@ function Install-ProcessGuard {
     [pscustomobject]@{
         mode         = $Mode
         graceSeconds = 1
+        trigger      = 'ondemand'
         taskName     = $GuardTaskName
         installedAt  = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         guardExe     = $guard
-        version      = '2.0.0'
+        version      = '2.0.1'
     } | ConvertTo-Json | Set-Content -LiteralPath $GuardConfig -Encoding UTF8
 
-    New-GuardTaskXml -Exe $guard -Mode $Mode -Grace 1 -OutFile $xmlFile | Out-Null
+    New-GuardTaskXml -Exe $guard -Mode $Mode -Grace 1 -OutFile $xmlFile -Trigger 'ondemand' | Out-Null
     Say ('已生成任务 XML: ' + $xmlFile) 'OK'
     & cmd.exe /c ('schtasks /create /tn "' + $GuardTaskName + '" /xml "' + $xmlFile + '" /f') 2>&1 | ForEach-Object { Write-Host ('  ' + $_); Add-Content $Log ('  ' + $_) -Encoding UTF8 }
-    Start-Process -FilePath $guard -ArgumentList @('--daemon', ('--mode=' + $Mode), '--grace=1') -WindowStyle Hidden
-    Start-Sleep -Milliseconds 800
-    $n = @(Get-Process -Name 'WpsProcessGuard' -ErrorAction SilentlyContinue).Count
-    Say ('守护进程数: ' + $n) $(if ($n -gt 0) { 'OK' } else { 'WARN' })
-    if ($n -gt 0) { return 0 }
-    Say '守护没有起来：任务若已注册会在下次登录时启动，也可以手工执行上面的 Start-Process。' 'WARN'
-    return 1
+    Say '按需模式已就绪：WPS 未运行时常驻进程数应为 0；WPS 启动时由守卫壳立即拉起，清理完自动退出。' 'OK'
+    Say '没装守卫壳的机器只能等下一分钟轮询，短会话最坏约 60 秒才补清。' 'INFO'
+    return 0
 }
-
-# 卸载守护 = 恢复原状（不恢复任何 WPS 文件，因为该功能本来就不改 WPS）
 function Uninstall-ProcessGuard {
     param([switch]$WhatIfOnly)
     Step 'v2.0 卸载进程清理守护（= 恢复原状）'
@@ -816,6 +865,10 @@ Say ("模式: " + $modeText + $(if ($DryRun) { ' (演练)' } else { '' }))
 Say ("用户: $Me    管理员: $isAdmin")
 
 # ── v2.0 参数校验 ──
+if ($AutostartMode -ne 'all' -and $AutostartMode -ne 'keep-cloud') {
+    Say ('「-AutostartMode」只接受 all 或 keep-cloud，收到: ' + $AutostartMode) 'ERR'
+    exit 2
+}
 if ($WithUpgrade -and -not $RestoreBackup) {
     Say '「-WithUpgrade」只能与「-RestoreBackup」一起使用' 'ERR'
     exit 2
@@ -883,6 +936,50 @@ $svcs = @(Get-WpsServices)
 if ($svcs) { $svcs | ForEach-Object { Say ("  " + $_.Name + "  " + $_.State + " / " + $_.StartMode + "  " + $_.PathName) 'WARN' } }
 else { Say "  无 WPS 服务" 'OK' }
 
+# ── v2.0.1：只读状态（任务 / 服务 / 守卫壳 / 云标记项）──
+if ($AutostartStatus) {
+    Step 'v2.0.1 关闭自启状态（只读）'
+    $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
+    if ($killer) {
+        $rc = Invoke-ProjectExe $killer @('--autostart-status')
+        Say ("日志: " + $Log)
+        exit $rc
+    }
+    Say '未找到 WpsAutostartKiller.exe，用等价命令现场统计：' 'WARN'
+    $cloudTasks = @($tasks | Where-Object { (Test-CloudMarked ($_.TaskName + ' ' + (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '))) })
+    Say ('  WPS 计划任务 : ' + @($tasks).Count + ' 条（其中云标记 ' + $cloudTasks.Count + ' 条）') 'INFO'
+    foreach ($t in $tasks) { Say ('    - ' + $t.TaskName + $(if (Test-CloudMarked $t.TaskName) { '   [云]' } else { '' })) 'INFO' }
+    if ($svcs) {
+        foreach ($s in $svcs) { Say ('  WPS 服务     : ' + $s.Name + '  ' + $s.State + ' / ' + $s.StartMode) 'INFO' }
+    } else { Say '  WPS 服务     : 无' 'INFO' }
+    $rootLauncher = $null
+    if ($layouts) { $rootLauncher = $layouts[0].LauncherRoot }
+    if ($rootLauncher) {
+        $realPath = Get-RealLauncherPath -Launcher $rootLauncher
+        $isShim = Test-Path -LiteralPath $realPath
+        Say ('  主入口       : ' + $rootLauncher + $(if ($isShim) { '   守卫壳已在位（原版存档存在）' } else { '   原版（未封锁）' })) 'INFO'
+    }
+    $cloudRun = 0; $cloudRunNames = @()
+    foreach ($k in @(
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+    )) {
+        if (-not (Test-Path $k)) { continue }
+        (Get-ItemProperty $k).PSObject.Properties |
+            Where-Object { $_.Name -notmatch '^PS' -and "$($_.Value)" -match 'wps|kingsoft|ksolaunch' } |
+            ForEach-Object {
+                if (Test-CloudMarked ($_.Name + ' ' + "$($_.Value)")) { $cloudRun++; $cloudRunNames += $_.Name }
+            }
+    }
+    Say ('  Run/RunOnce  : 命中 WPS 相关 ' + $cloudRun + ' 条云标记项' + $(if ($cloudRunNames) { '（' + ($cloudRunNames -join ', ') + '）' } else { '' })) 'INFO'
+    Say ('  云标记正则   : ' + $script:CloudRegex) 'INFO'
+    Say '  提示：-Apply 默认 all（全关）；-Apply -AutostartMode keep-cloud 保留云同步/云盘自启。' 'INFO'
+    Say ("日志: " + $Log)
+    exit 0
+}
 # ── 恢复模式 ──
 if ($Restore) {
     Step "恢复原装"
@@ -988,6 +1085,22 @@ if (-not $Apply) {
     exit 0
 }
 
+# ── v2.0.1：-Apply 配 -AutostartMode 时，优先转调主程序 --kill-autostart（同一套两模式实现）──
+# 只有显式给了 -AutostartMode 才走这条；只写 -Apply 时行为与 v2.0.0 完全一致（内置流程）。
+if ($Apply -and $PSBoundParameters.ContainsKey('AutostartMode')) {
+    Step ('v2.0.1 关闭自启（模式: ' + $AutostartMode + '）')
+    $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
+    if ($killer) {
+        if ($DryRun) { Show-Cmd ($killer + ' --kill-autostart ' + $AutostartMode); exit 0 }
+        Say ('转调主程序：--kill-autostart ' + $AutostartMode + '（备份、日志、复核都由主程序完成）') 'INFO'
+        $rc = Invoke-ProjectExe $killer @('--kill-autostart', $AutostartMode)
+        exit $rc
+    }
+    Say '未找到 WpsAutostartKiller.exe，回退到脚本内置封锁流程（按模式过滤云相关项）。' 'WARN'
+    if ($AutostartMode -eq 'keep-cloud') {
+        Say '  keep-cloud：保留 wpscloudsvr 服务与云标记任务/Run 项，跳过「WPS Cloud Files\update」目录锁。' 'INFO'
+    }
+}
 # ── 执行封锁 ──
 $WorkDir = Join-Path $Base '.work'
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
@@ -1049,6 +1162,10 @@ Step "1. 结束 WPS 进程"
 if ($SkipKill) { Say "已跳过" 'WARN' }
 else {
     $names = @('wps','wpsoffice','wpscloudsvr','wpscloudlaunch','wpscenter','wpslingxi','ksolaunch','wpsupdate','updateself','promecefpluginhost')
+    if ($AutostartMode -eq 'keep-cloud') {
+        $names = $names | Where-Object { -not (Test-CloudMarked $_) }
+        Say '  keep-cloud：保留 wpscloudsvr / wpscloudlaunch 进程' 'INFO'
+    }
     $n = 0
     Get-Process -Name $names -ErrorAction SilentlyContinue | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop; $n++ } catch {} }
     Say ("  已结束 $n 个进程") 'OK'
@@ -1056,6 +1173,11 @@ else {
 
 Step "2. 禁用并删除 WPS 计划任务"
 foreach ($t in $tasks) {
+    $blob = $t.TaskName + ' ' + (($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ')
+    if ($AutostartMode -eq 'keep-cloud' -and (Test-CloudMarked $blob)) {
+        Say ("  保留（云标记）: " + $t.TaskName) 'INFO'
+        continue
+    }
     try { Disable-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop | Out-Null; Say ("  已禁用: " + $t.TaskName) 'OK' } catch { Say ("  禁用 " + $t.TaskName + " 失败: " + $_.Exception.Message) 'WARN' }
     try { Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction Stop; Say ("  已删除: " + $t.TaskName) 'OK' } catch { Say ("  删除 " + $t.TaskName + " 需管理员或 DACL 受限，已保留禁用状态") 'WARN' }
 }
@@ -1072,6 +1194,10 @@ foreach ($k in @(
     (Get-ItemProperty $k).PSObject.Properties |
         Where-Object { $_.Name -notmatch '^PS' -and "$($_.Value)" -match 'wps|kingsoft|ksolaunch' } |
         ForEach-Object {
+            if ($AutostartMode -eq 'keep-cloud' -and (Test-CloudMarked ($_.Name + ' ' + "$($_.Value)"))) {
+                Say ("  保留（云标记）: " + $_.Name) 'INFO'
+                return
+            }
             try { Remove-ItemProperty $k -Name $_.Name -Force -ErrorAction Stop; Say ("  已删 " + $k + " :: " + $_.Name) 'OK' } catch { Say ("  删除 " + $_.Name + " 失败") 'WARN' }
         }
 }
@@ -1114,13 +1240,21 @@ foreach ($l in $layouts) {
 Step "6. 目录级 DENY (WD,AD)"
 foreach ($l in $layouts) {
     foreach ($d in @($l.RootDir, (Join-Path $env:LOCALAPPDATA 'Kingsoft\WPS Cloud Files\update')) | Where-Object { $_ -and (Test-Path $_) }) {
+        if ($AutostartMode -eq 'keep-cloud' -and (Test-CloudMarked $d)) {
+            Say ("  保留（云目录，不锁）: " + $d) 'INFO'
+            continue
+        }
         icacls $d /deny "${Me}:(WD,AD)" 2>&1 | Out-Null
         Say ("  " + $d) 'OK'
     }
 }
 
 Step "7. 服务启动类型改为 Disabled"
+if ($AutostartMode -eq 'keep-cloud') {
+    Say '  keep-cloud：保留云服务，未改动（启动类型与运行状态一律不动）' 'INFO'
+}
 foreach ($s in $svcs) {
+    if ($AutostartMode -eq 'keep-cloud' -and (Test-CloudMarked $s.Name)) { continue }
     if ($isAdmin) {
         sc.exe config $s.Name start= disabled 2>&1 | Out-Null
         sc.exe stop $s.Name 2>&1 | Out-Null

@@ -18,6 +18,7 @@
 
 > 注意：`WPS-Autostart-Portable.ps1` 是自包含的（守卫壳源码、图标提取、备份还原全在文件里），**只拷这一个文件就能用**。
 > `Wps-ProcessGuard.ps1` 不自己实现窗口检测/杀进程判定 —— 它只定位/编译 `WpsProcessGuard.exe` 然后转调，判定逻辑只有一份。
+> v2.0.1 起守护默认**按需**（`-Trigger ondemand`）：WPS 启动时由守卫壳拉起、清理完退出；`-Trigger resident` 才是旧的常驻。
 > 进程清理的原理与排障（判定规则 / 两种模式 / cloud-host / 日志字段 / FAQ）见 [`../docs/进程清理模式.md`](../docs/进程清理模式.md)。
 > 另外三个是辅助工具。
 > 两个 v2.0 脚本都要求 **Windows PowerShell 5.1**（`.ps1` 存为 UTF-8 **带 BOM**，否则中文会乱码）。
@@ -48,8 +49,9 @@
 # ── v2.0 新增 ──
 # 7. 进程清理（关掉 WPS 后清后台进程）
 .\Wps-ProcessGuard.ps1 -Status
-.\Wps-ProcessGuard.ps1 -Install -Mode all            # 全清
+.\Wps-ProcessGuard.ps1 -Install -Mode all            # 全清（默认按需触发）
 .\Wps-ProcessGuard.ps1 -Install -Mode keep-sync      # 保留 wpscloudsvr / wpscloudlaunch
+.\Wps-ProcessGuard.ps1 -Install -Mode all -Trigger resident   # 装回常驻（不推荐）
 .\Wps-ProcessGuard.ps1 -Once -Mode all               # 立即清一次
 .\Wps-ProcessGuard.ps1 -Uninstall                    # 卸载 = 恢复原状
 
@@ -60,6 +62,10 @@
 .\WPS-Autostart-Portable.ps1 -BackupList
 .\WPS-Autostart-Portable.ps1 -RestoreBackup latest
 .\WPS-Autostart-Portable.ps1 -RestoreBackup '#2' -WithUpgrade
+
+# 10. 关闭自启两模式（v2.0.1）
+.\WPS-Autostart-Portable.ps1 -AutostartStatus
+.\WPS-Autostart-Portable.ps1 -Apply -AutostartMode keep-cloud
 ```
 
 执行策略受限时：
@@ -118,6 +124,8 @@ powershell -ExecutionPolicy Bypass -File .\WPS-Autostart-Portable.ps1 -Apply
 | `-BackupList` | 开关 | 列出 `backup-*` 与 `upgrade-backup-*`（序号 / 时间 / 类型 / 进程模式 / 有无升级备份 / 文件数 / 大小 / 目录；按目录名倒序） |
 | `-RestoreBackup <path\|latest\|#N>` | 路径 / `latest` / `#N` | 从指定备份恢复。`#N` 是 `-BackupList` 的序号（1 起） |
 | `-WithUpgrade` | 开关 | 只能与 `-RestoreBackup` 同用：顺带恢复升级服务器地址 |
+| `-AutostartMode <all\|keep-cloud>` | 两档 | 配合 `-Apply`：`all`（默认）全关；`keep-cloud` 保留云同步与云盘自启。**显式给出时会转调主程序 `--kill-autostart`**，主程序缺失才回退到脚本内置流程并按云标记过滤 |
+| `-AutostartStatus` | 开关 | 只读：任务数 / 服务 / 守卫壳 / 云标记项（等价 `--autostart-status`） |
 
 调用规则（避免互相干扰）：
 
@@ -157,6 +165,7 @@ WpsAutostartKiller.exe --backup-list / --restore-backup '<dir|latest|#N>' [--wit
 | `-Install` | 安装/切换守护（必须配 `-Mode`），转调 `--guard-install` |
 | `-Mode <all\|keep-sync>` | 清理模式：`all` 全清；`keep-sync` 保留 `wpscloudsvr.exe` / `wpscloudlaunch.exe` |
 | `-Grace <0-120>` | 宽限期秒数，默认 **1**；`0` = 关窗立即清理（WPS 窗口全消失后等这么久再动手；开机残留清理固定等 `max(grace,5)` 秒，不受影响） |
+| `-Trigger <ondemand\|resident>` | 触发方式：`ondemand`（默认，按需：WPS 启动时拉起、清理完退出）；`resident` = 旧常驻。仅 `-Install` 有效 |
 | `-Uninstall` | 卸载守护（= 恢复原状），转调 `--guard-uninstall` |
 | `-Once` | 立即清一次（必须配 `-Mode`），转调 `WpsProcessGuard.exe --once` 或 `--guard-once` |
 | `-DryRun` | 只打印将要执行的命令，不执行 |

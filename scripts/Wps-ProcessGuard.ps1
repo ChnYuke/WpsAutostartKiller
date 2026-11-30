@@ -22,9 +22,15 @@
         .\Wps-ProcessGuard.ps1 -Install -Mode all           # 装守护：关掉 WPS 后清掉全部相关进程
         .\Wps-ProcessGuard.ps1 -Install -Mode keep-sync     # 装守护：保留 wpscloudsvr 同步与云盘
         .\Wps-ProcessGuard.ps1 -Install -Mode all -Grace 5  # 宽限期改成 5 秒（默认 1，范围 0-120；0 = 关窗立即清理）
+        .\Wps-ProcessGuard.ps1 -Install -Mode all -Trigger resident   # 改回常驻（v2.0.0 旧行为，不推荐）
         .\Wps-ProcessGuard.ps1 -Once -Mode all              # 不装守护，立即按模式清理一次
         .\Wps-ProcessGuard.ps1 -Uninstall                   # 卸载守护（= 恢复原状）
         任意动作加 -DryRun                                  # 只打印将要执行的命令，不执行
+
+    触发方式（v2.0.1 起默认「按需」）：
+        ondemand  WPS 启动时由守卫壳立即拉起，清理完自动退出；平时靠计划任务「登录 + 每分钟」唤醒。
+                  WPS 未运行时通常看不到 WpsProcessGuard 进程（任务实例存在 <1s 属正常）。
+        resident  旧的常驻行为：装了就一直挂在后台。只有你确实需要「随时盯着」时才用。
 
     退出码：0 = 成功；1 = 运行失败；2 = 参数/环境错误。
 
@@ -45,6 +51,10 @@ param(
     # 宽限期（秒）：WPS 窗口全部关闭后等这么久再动手。默认 1；0 = 关窗立即清理。
     # 注意：与「启动残留清理」无关，那条固定等 max(grace,5) 秒。
     [int]$Grace = 1,
+
+    # 触发方式（v2.0.1）：ondemand = 按需（默认，WPS 启动时拉起、清理完退出；任务每分钟唤醒一次）
+    #                 resident = 常驻（v2.0.0 旧行为，一直挂在后台）
+    [string]$Trigger = 'ondemand',
 
     # 演练：只打印命令与目标路径，不执行任何动作
     [switch]$DryRun
@@ -91,16 +101,19 @@ function Show-Cmd {
 
 function Show-Usage {
     Write-Host ''
-    Write-Host 'Wps-ProcessGuard.ps1 —— WPS 进程清理守护命令行包装（v2.0.0）' -ForegroundColor Cyan
+    Write-Host 'Wps-ProcessGuard.ps1 —— WPS 进程清理守护命令行包装（v2.0.1）' -ForegroundColor Cyan
     Write-Host ''
     Write-Host '用法（四个动作必须选且只能选一个）：'
     Write-Host '  .\Wps-ProcessGuard.ps1 -Status'
-    Write-Host '  .\Wps-ProcessGuard.ps1 -Install -Mode all|keep-sync [-Grace 1]'
+    Write-Host '  .\Wps-ProcessGuard.ps1 -Install -Mode all|keep-sync [-Grace 1] [-Trigger ondemand|resident]'
     Write-Host '  .\Wps-ProcessGuard.ps1 -Uninstall'
     Write-Host '  .\Wps-ProcessGuard.ps1 -Once -Mode all|keep-sync [-Grace 1]'
     Write-Host ''
     Write-Host '宽限期：默认 1 秒，可调 0-120；0 = 关掉 WPS 立即清理。'
     Write-Host '        （与「开机残留清理」无关：那条固定等 max(grace,5) 秒。）'
+    Write-Host '触发方式（默认 ondemand）：'
+    Write-Host '  ondemand  按需：WPS 启动时由守卫壳拉起，清理完自动退出；平时靠任务「登录 + 每分钟」唤醒'
+    Write-Host '  resident  常驻：装了就一直挂着（v2.0.0 旧行为，不推荐）'
     Write-Host ''
     Write-Host '模式说明：'
     Write-Host '  all        关闭 WPS 窗口后结束全部 WPS 相关进程（含 wpscloudsvr / wpscloudlaunch）'
@@ -266,6 +279,23 @@ function Show-GuardStatus {
     }
 
     Say '主程序与守护都不存在，改为读任务/进程/状态文件（等价命令）：' 'WARN'
+
+    # v2.0.1：触发方式与当前阶段（按需模式看 phase，常驻模式看进程）
+    $trig = '（未配置，按需 ondemand）'
+    if (Test-Path -LiteralPath $GuardConfig) {
+        $cfgText = Read-SharedText -Path $GuardConfig
+        $m = [regex]::Match($cfgText, '"trigger"\s*:\s*"([^"]*)"')
+        if ($m.Success -and $m.Groups[1].Value) { $trig = $m.Groups[1].Value }
+    }
+    $phase = '（无状态文件）'
+    if (Test-Path -LiteralPath $GuardState) {
+        $stText = Read-SharedText -Path $GuardState
+        $m2 = [regex]::Match($stText, '"phase"\s*:\s*"([^"]*)"')
+        if ($m2.Success -and $m2.Groups[1].Value) { $phase = $m2.Groups[1].Value }
+    }
+    Say ('  触发方式    : ' + $trig + '    （ondemand = 按需，WPS 启动时拉起、清理完退出；resident = 常驻）') 'INFO'
+    Say ('  当前阶段    : ' + $phase + '    （monitoring / cleaning / exited）') 'INFO'
+
     Show-Cmd ('schtasks /query /tn "' + $GuardTaskName + '" /fo LIST')
     & cmd.exe /c ('schtasks /query /tn "' + $GuardTaskName + '" /fo LIST') 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
     Show-Cmd 'tasklist /fi "imagename eq WpsProcessGuard.exe"'
@@ -287,19 +317,18 @@ function Show-GuardStatus {
     return 0
 }
 
-# 生成守护任务的 XML（UTF-16）。关键点：LogonTrigger 里必须写 <UserId>当前用户</UserId>，
-# 缺了它这个触发器等于「任意用户登录」，非提权注册会被拒（Access is denied，2026-11-29 本机实测）。
+# 生成守护任务的 XML（UTF-16）。关键点：
+#   ① LogonTrigger 里必须写 <UserId>当前用户</UserId>，缺了它这个触发器等于「任意用户登录」，
+#      非提权注册会被拒（Access is denied，2026-11-29 本机实测）；
+#   ② 按需模式（ondemand）动作是 `--auto`，触发器 = 登录 + 每分钟轮询；
+#      常驻模式（resident）动作是 `--daemon`，触发器只有登录。
+#      Task Scheduler 的重复间隔最小是 1 分钟（PT15S 会被拒），所以取 PT1M。
 function New-GuardTaskXml {
-    param([string]$Exe, [string]$Mode, [int]$Grace, [string]$OutFile)
+    param([string]$Exe, [string]$Mode, [int]$Grace, [string]$OutFile, [string]$Trigger = 'ondemand')
     $u = "$env:USERDOMAIN\$env:USERNAME"
-    $xml = @"
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Author>WpsAutostartKiller</Author>
-    <Description>WPS Autostart Killer v2.0.0 — WPS 残留进程清理守护</Description>
-    <URI>\$GuardTaskName</URI>
-  </RegistrationInfo>
+    $startBoundary = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+    if ($Trigger -eq 'resident') {
+        $triggers = @"
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
@@ -307,7 +336,38 @@ function New-GuardTaskXml {
       <Delay>PT15S</Delay>
     </LogonTrigger>
   </Triggers>
-  <Principals>
+"@
+        $argLine = "--daemon --mode=$Mode --grace=$Grace"
+    } else {
+        $triggers = @"
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$u</UserId>
+      <Delay>PT15S</Delay>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Enabled>true</Enabled>
+      <StartBoundary>$startBoundary</StartBoundary>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <Duration>P3650D</Duration>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>
+  </Triggers>
+"@
+        $argLine = "--auto --mode=$Mode --grace=$Grace"
+    }
+    $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>WpsAutostartKiller</Author>
+    <Description>WPS Autostart Killer v2.0.1 — WPS 残留进程清理守护（$Trigger）</Description>
+    <URI>\$GuardTaskName</URI>
+  </RegistrationInfo>
+$triggers  <Principals>
     <Principal id="Author">
       <UserId>$u</UserId>
       <LogonType>InteractiveToken</LogonType>
@@ -340,7 +400,7 @@ function New-GuardTaskXml {
   <Actions Context="Author">
     <Exec>
       <Command>$Exe</Command>
-      <Arguments>--daemon --mode=$Mode --grace=$Grace</Arguments>
+      <Arguments>$argLine</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -352,12 +412,13 @@ function New-GuardTaskXml {
 # ── 安装 ──
 function Install-Guard {
     param([string]$Mode)
-    Step ('安装守护（模式 ' + $Mode + '，宽限 ' + $Grace + ' 秒）')
+    Step ('安装守护（模式 ' + $Mode + '，宽限 ' + $Grace + ' 秒，触发 ' + $Trigger + '）')
 
     $killer = Find-ProjectExe 'WpsAutostartKiller.exe'
     if ($killer) {
-        if ($DryRun) { Show-Cmd ($killer + ' --guard-install ' + $Mode + ' --grace=' + $Grace); return 0 }
-        $rc = Invoke-ProjectExe $killer @('--guard-install', $Mode, ('--grace=' + $Grace))
+        $kArgs = @('--guard-install', $Mode, ('--grace=' + $Grace), ('--trigger=' + $Trigger))
+        if ($DryRun) { Show-Cmd ($killer + ' ' + ($kArgs -join ' ')); return 0 }
+        $rc = Invoke-ProjectExe $killer $kArgs
         if ($rc -ne 0) {
             Say '安装没有成功。常见原因：' 'WARN'
             Say '  1) 缺 dist\WpsProcessGuard.exe → 跑 src\build.cmd，或把该 exe 与主程序放同一目录' 'WARN'
@@ -374,7 +435,11 @@ function Install-Guard {
         return 1
     }
     $xmlFile = Join-Path $StateDir 'guard-task.xml'
-    $start   = 'Start-Process "' + $guard + '" -ArgumentList "--daemon","--mode=' + $Mode + '","--grace=' + $Grace + '" -WindowStyle Hidden'
+    if ($Trigger -eq 'resident') {
+        $start = 'Start-Process "' + $guard + '" -ArgumentList "--daemon","--mode=' + $Mode + '","--grace=' + $Grace + '" -WindowStyle Hidden'
+    } else {
+        $start = '（按需模式不常驻：无需手工启动；WPS 启动时由守卫壳拉起，平时由计划任务每分钟唤醒）'
+    }
     Show-Cmd ('# 1) 生成 UTF-16 任务 XML → ' + $xmlFile)
     Show-Cmd ('schtasks /create /tn "' + $GuardTaskName + '" /xml "' + $xmlFile + '" /f')
     Show-Cmd $start
@@ -385,23 +450,31 @@ function Install-Guard {
     [pscustomobject]@{
         mode         = $Mode
         graceSeconds = $Grace
+        trigger      = $Trigger
         taskName     = $GuardTaskName
         installedAt  = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         guardExe     = $guard
-        version      = '2.0.0'
+        version      = '2.0.1'
     } | ConvertTo-Json | Set-Content -LiteralPath $GuardConfig -Encoding UTF8
     Say ('已写配置: ' + $GuardConfig) 'OK'
 
-    New-GuardTaskXml -Exe $guard -Mode $Mode -Grace $Grace -OutFile $xmlFile | Out-Null
+    New-GuardTaskXml -Exe $guard -Mode $Mode -Grace $Grace -OutFile $xmlFile -Trigger $Trigger | Out-Null
     Say ('已生成任务 XML: ' + $xmlFile) 'OK'
     & cmd.exe /c ('schtasks /create /tn "' + $GuardTaskName + '" /xml "' + $xmlFile + '" /f') 2>&1 | ForEach-Object { Write-Host ('  ' + $_); Add-Content $Log ('  ' + $_) -Encoding UTF8 }
-    Start-Process -FilePath $guard -ArgumentList @('--daemon', ('--mode=' + $Mode), ('--grace=' + $Grace)) -WindowStyle Hidden
-    Start-Sleep -Milliseconds 800
-    $n = @(Get-Process -Name 'WpsProcessGuard' -ErrorAction SilentlyContinue).Count
-    Say ('守护进程数: ' + $n) $(if ($n -gt 0) { 'OK' } else { 'WARN' })
-    if ($n -gt 0) { return 0 }
-    Say '守护没有起来：任务若已注册会在下次登录时启动，也可手工执行上面的 Start-Process。' 'WARN'
-    return 1
+
+    if ($Trigger -eq 'resident') {
+        Start-Process -FilePath $guard -ArgumentList @('--daemon', ('--mode=' + $Mode), ('--grace=' + $Grace)) -WindowStyle Hidden
+        Start-Sleep -Milliseconds 800
+        $n = @(Get-Process -Name 'WpsProcessGuard' -ErrorAction SilentlyContinue).Count
+        Say ('守护进程数: ' + $n) $(if ($n -gt 0) { 'OK' } else { 'WARN' })
+        if ($n -gt 0) { return 0 }
+        Say '守护没有起来：任务若已注册会在下次登录时启动，也可手工执行上面的 Start-Process。' 'WARN'
+        return 1
+    }
+
+    Say '按需模式已就绪：WPS 未运行时常驻进程数应为 0（计划任务每分钟唤醒一次，任务实例存在 <1s 属正常）。' 'OK'
+    Say 'WPS 启动时由守卫壳（ksolaunch.exe）立即拉起；没装守卫壳的机器只能等下一分钟轮询，最坏约 60 秒。' 'INFO'
+    return 0
 }
 
 # ── 卸载（= 恢复原状） ──
@@ -496,11 +569,19 @@ if ($action -eq 'Install' -or $action -eq 'Once') {
         Say ('「-Grace」必须在 0-120 秒之间（默认 1；0 = 关窗立即清理），收到: ' + $Grace) 'ERR'
         exit 2
     }
+    if ($Trigger -ne 'ondemand' -and $Trigger -ne 'resident') {
+        Say ('「-Trigger」只接受 ondemand（按需，默认）或 resident（常驻），收到: ' + $Trigger) 'ERR'
+        Show-Usage
+        exit 2
+    }
 } else {
     if ($Mode) { Say ('「-Mode」只对 -Install / -Once 有效，本次忽略: ' + $Mode) 'WARN' }
+    if ($PSBoundParameters.ContainsKey('Trigger')) {
+        Say ('「-Trigger」只对 -Install 有效，本次忽略: ' + $Trigger) 'WARN'
+    }
 }
 
-Say ('动作: ' + $action + '    -DryRun: ' + $DryRun.IsPresent)
+Say ('动作: ' + $action + '    -DryRun: ' + $DryRun.IsPresent + '    -Trigger: ' + $Trigger)
 Say ('用户: ' + "$env:USERDOMAIN\$env:USERNAME" + '    管理员: ' + $isAdmin)
 
 # ══════════════════════════════════════════════════════════════
